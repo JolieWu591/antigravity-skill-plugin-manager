@@ -110,14 +110,33 @@ export async function installPlugin({ targetDir = DEFAULT_TARGET_DIR, skipValida
     }
 
     let backedUpToRecycleBin = false;
+    let inPlaceFallback = false;
+    let recycledDirectly = false;
     if (existsSync(resolvedTarget)) {
-      const rec = await moveToRecycleBin(resolvedTarget);
-      backedUpToRecycleBin = Boolean(rec?.moved);
+      try {
+        const rec = await moveToRecycleBin(resolvedTarget);
+        backedUpToRecycleBin = Boolean(rec?.moved);
+        recycledDirectly = backedUpToRecycleBin;
+      } catch {
+        // Antigravity may hold an active directory handle on the live plugin folder on Windows.
+        // Back up a full snapshot to the Recycle Bin, then overwrite files in place.
+        const backupDir = join(parentDir, `.backup-${PLUGIN_DIR_NAME}-${process.pid}-${Date.now()}`);
+        cpSync(resolvedTarget, backupDir, { recursive: true, force: true });
+        const recBak = await moveToRecycleBin(backupDir);
+        backedUpToRecycleBin = Boolean(recBak?.moved);
+        inPlaceFallback = true;
+      }
     }
 
-    try {
-      renameSync(stagingDir, resolvedTarget);
-    } catch {
+    if (recycledDirectly || !existsSync(resolvedTarget)) {
+      try {
+        renameSync(stagingDir, resolvedTarget);
+      } catch {
+        cpSync(stagingDir, resolvedTarget, { recursive: true, force: true });
+        await moveToRecycleBin(stagingDir).catch(() => {});
+        inPlaceFallback = true;
+      }
+    } else {
       cpSync(stagingDir, resolvedTarget, { recursive: true, force: true });
       await moveToRecycleBin(stagingDir).catch(() => {});
     }
@@ -132,6 +151,7 @@ export async function installPlugin({ targetDir = DEFAULT_TARGET_DIR, skipValida
       validated: validation.passed,
       validationRan: validation.ran,
       backedUpToRecycleBin,
+      inPlaceFallback,
       themePatchDetected: isThemePatchInstalled(),
       customizationLink: `customization://${PLUGIN_DIR_NAME}`,
     };
