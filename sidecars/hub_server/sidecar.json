@@ -1,0 +1,29 @@
+{
+  "display_name": "扩展更新中心",
+  "description": "集中查看已安装的外部插件与独立 Skill，支持一键检查更新、回收站安全备份原地更新及粘贴 GitHub 链接一键安装。",
+  "command": "node",
+  "args": ["--disable-warning=ExperimentalWarning", "server.mjs"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "1"
+  },
+  "restart_policy": "always",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "扩展更新中心",
+    "views": [
+      {
+        "path": "/global",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
+        "title": "扩展更新中心"
+      },
+      {
+        "path": "/pane",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "扩展更新中心"
+      }
+    ]
+  }
+}

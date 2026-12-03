@@ -1,0 +1,18 @@
+{
+  "name": "antigravity-skill-plugin-manager",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Native Antigravity sidebar UI plugin for managing external plugins & skills, rate-limit-free update checks, Recycle-Bin safe updates, and 1-click GitHub installs.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/run-tests.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JolieWu591/antigravity-skill-plugin-manager.git"
+  },
+  "homepage": "https://github.com/JolieWu591/antigravity-skill-plugin-manager#readme"
+}

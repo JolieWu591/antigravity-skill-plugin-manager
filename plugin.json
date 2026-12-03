@@ -1,0 +1,19 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "extension-hub",
+  "displayName": "扩展与技能管理器",
+  "version": "1.0.0",
+  "description": "统一盘点本机已安装的外部 Plugin 与独立 Skill，支持零限流检查 GitHub 最新版本、回收站安全备份原地更新，以及粘贴 GitHub 链接一键识别并安装新扩展。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "JolieWu591",
+    "url": "https://github.com/JolieWu591"
+  },
+  "homepage": "https://github.com/JolieWu591/antigravity-skill-plugin-manager",
+  "repository": "https://github.com/JolieWu591/antigravity-skill-plugin-manager",
+  "suggestedPrompts": [
+    "打开扩展与技能管理器检查所有外部插件和技能的更新状态",
+    "帮我从 GitHub 仓库安装一套新的工作流技能",
+    "查看本机已安装的外部插件与独立 Skill 列表"
+  ]
+}

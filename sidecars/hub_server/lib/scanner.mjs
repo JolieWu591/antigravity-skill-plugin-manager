@@ -1,0 +1,334 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  AGENTS_SKILLS_DIR,
+  CONFIG_JSON_PATH,
+  GLOBAL_SKILLS_DIR,
+  PLUGINS_DIR,
+  SKILL_LOCK_PATH
+} from './paths.mjs';
+import { seedKnownItems } from './registry.mjs';
+
+export function parseFrontmatter(markdownText) {
+  const match = markdownText.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!match) return {};
+  const yaml = match[1];
+  const result = {};
+  const lines = yaml.split(/\r?\n/);
+  let currentKey = null;
+  let blockMode = null;
+  let blockLines = [];
+
+  const flushBlock = () => {
+    if (currentKey && blockMode) {
+      result[currentKey] = blockLines.join(' ').trim();
+      currentKey = null;
+      blockMode = null;
+      blockLines = [];
+    }
+  };
+
+  for (const line of lines) {
+    if (blockMode) {
+      if (/^\s+/.test(line)) {
+        blockLines.push(line.trim());
+        continue;
+      }
+      flushBlock();
+    }
+
+    const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    let val = kv[2].trim();
+    if (val === '>-' || val === '>' || val === '|-' || val === '|') {
+      currentKey = key;
+      blockMode = val;
+      blockLines = [];
+    } else {
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      result[key] = val;
+    }
+  }
+  flushBlock();
+  return result;
+}
+
+function safeReadJson(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function extractGitHubRepoUrl(candidate) {
+  if (!candidate) return null;
+  const raw = typeof candidate === 'string' ? candidate : candidate.url;
+  if (typeof raw !== 'string') return null;
+  const m = raw.trim().match(/^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i);
+  if (!m) return null;
+  return `https://github.com/${m[1]}/${m[2]}`;
+}
+
+function readSkillsUnderDir(skillsDir) {
+  if (!fs.existsSync(skillsDir)) return [];
+  const entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+  const skills = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const skillDir = path.join(skillsDir, entry.name);
+    const skillMd = path.join(skillDir, 'SKILL.md');
+    if (!fs.existsSync(skillMd)) continue;
+    let fm = {};
+    try {
+      fm = parseFrontmatter(fs.readFileSync(skillMd, 'utf8'));
+    } catch {
+      fm = {};
+    }
+    skills.push({
+      name: fm.name || entry.name,
+      dirName: entry.name,
+      description: fm.description || '',
+      disableModelInvocation: fm['disable-model-invocation'] === 'true'
+    });
+  }
+  return skills.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function scanPluginsOnDisk(configJson) {
+  if (!fs.existsSync(PLUGINS_DIR)) return [];
+  const configPlugins = configJson?.plugins && typeof configJson.plugins === 'object' ? configJson.plugins : {};
+  const entries = fs.readdirSync(PLUGINS_DIR, { withFileTypes: true });
+  const results = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+    const dir = entry.name;
+    const fullPath = path.join(PLUGINS_DIR, dir);
+    const manifest =
+      safeReadJson(path.join(fullPath, 'plugin.json')) ||
+      safeReadJson(path.join(fullPath, '.antigravity-plugin', 'plugin.json')) ||
+      {};
+    const skills = readSkillsUnderDir(path.join(fullPath, 'skills'));
+    const hasSidecars = fs.existsSync(path.join(fullPath, 'sidecars'));
+    const hasThemes = fs.existsSync(path.join(fullPath, 'themes'));
+    const cfgEntry = configPlugins[dir] || {};
+    const installedFrom = cfgEntry.installedFrom || null;
+    const disabled = cfgEntry.enabled === false || manifest.disabled === true;
+
+    const repoUrl =
+      extractGitHubRepoUrl(manifest.repository) ||
+      extractGitHubRepoUrl(manifest.author) ||
+      extractGitHubRepoUrl(manifest.homepage);
+
+    let category = 'external-plugin';
+    let defaultUpdateMode = repoUrl ? 'auto-update' : 'untracked';
+    let defaultAdapter = 'native-plugin';
+
+    if (dir === 'extension-hub') {
+      category = 'self';
+      defaultUpdateMode = 'self';
+    } else if (installedFrom?.marketplace && String(installedFrom.marketplace).startsWith('antigravity-plugins-')) {
+      category = 'official';
+      defaultUpdateMode = 'managed-official';
+      defaultAdapter = 'marketplace';
+    } else if (hasSidecars || hasThemes || dir.startsWith('chuanban-')) {
+      category = 'community-installer';
+      defaultUpdateMode = repoUrl ? 'release-only' : 'untracked';
+      defaultAdapter = 'external-release';
+    }
+
+    results.push({
+      key: `plugin:${dir}`,
+      kind: 'plugin',
+      id: dir,
+      dir,
+      name: manifest.name || dir,
+      displayName: manifest.displayName || manifest.display_name || manifest.name || dir,
+      description: manifest.description || '',
+      version: manifest.version || installedFrom?.version || null,
+      path: fullPath,
+      category,
+      disabled,
+      hasSidecars,
+      hasThemes,
+      installedFrom,
+      repoUrl,
+      defaultUpdateMode,
+      defaultAdapter,
+      skills,
+      skillCount: skills.length
+    });
+  }
+
+  return results;
+}
+
+function scanStandaloneSkillsOnDisk(skillLock) {
+  const lockSkills = skillLock?.skills && typeof skillLock.skills === 'object' ? skillLock.skills : {};
+  const map = new Map();
+
+  const visitRoot = (rootDir, label) => {
+    if (!fs.existsSync(rootDir)) return;
+    const entries = fs.readdirSync(rootDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(rootDir, entry.name);
+      const skillMd = path.join(fullPath, 'SKILL.md');
+      if (!fs.existsSync(skillMd)) continue;
+
+      let realPath = fullPath;
+      try {
+        realPath = fs.realpathSync(fullPath);
+      } catch {
+        realPath = fullPath;
+      }
+
+      const normKey = realPath.toLowerCase();
+      let fm = {};
+      try {
+        fm = parseFrontmatter(fs.readFileSync(skillMd, 'utf8'));
+      } catch {
+        fm = {};
+      }
+
+      const lockEntry = lockSkills[entry.name] || null;
+      const lockRepoUrl =
+        lockEntry?.sourceType === 'github' ? extractGitHubRepoUrl(lockEntry.sourceUrl || `https://github.com/${lockEntry.source}`) : null;
+
+      if (!map.has(normKey)) {
+        map.set(normKey, {
+          key: `skill:${entry.name}`,
+          kind: 'skill',
+          id: entry.name,
+          name: fm.name || entry.name,
+          displayName: fm.name || entry.name,
+          description: fm.description || '',
+          version: null,
+          path: realPath,
+          locations: [label],
+          paths: [fullPath],
+          category: 'standalone-skill',
+          repoUrl: lockRepoUrl,
+          subpath: lockEntry?.skillPath ? path.posix.dirname(String(lockEntry.skillPath).replace(/\\/g, '/')) : '',
+          defaultUpdateMode: lockRepoUrl ? 'auto-update' : 'untracked',
+          defaultAdapter: 'single-skill',
+          skills: [
+            {
+              name: fm.name || entry.name,
+              dirName: entry.name,
+              description: fm.description || ''
+            }
+          ],
+          skillCount: 1
+        });
+      } else {
+        const existing = map.get(normKey);
+        if (!existing.locations.includes(label)) {
+          existing.locations.push(label);
+        }
+        existing.paths.push(fullPath);
+      }
+    }
+  };
+
+  visitRoot(GLOBAL_SKILLS_DIR, '~/.gemini/config/skills');
+  visitRoot(AGENTS_SKILLS_DIR, '~/.agents/skills');
+
+  return Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function scanInventory(dataDir) {
+  const configJson = safeReadJson(CONFIG_JSON_PATH);
+  const skillLock = safeReadJson(SKILL_LOCK_PATH);
+
+  const diskPlugins = scanPluginsOnDisk(configJson);
+  const diskSkills = scanStandaloneSkillsOnDisk(skillLock);
+  const registry = seedKnownItems(dataDir, diskPlugins);
+
+  const merged = [];
+
+  for (const item of [...diskPlugins, ...diskSkills]) {
+    const reg = registry.items[item.key] || {};
+    const repoUrl = reg.repoUrl !== undefined ? reg.repoUrl : item.repoUrl;
+    const updateMode = reg.updateMode || (item.category === 'official' ? 'managed-official' : item.category === 'self' ? 'self' : repoUrl ? item.defaultUpdateMode : 'untracked');
+    const adapter = reg.adapter || item.defaultAdapter;
+    const installedVersion = item.version || reg.installedVersion || null;
+
+    merged.push({
+      key: item.key,
+      kind: item.kind,
+      id: item.id,
+      name: item.name,
+      displayName: item.displayName,
+      description: item.description,
+      category: item.category,
+      path: item.path,
+      locations: item.locations || null,
+      disabled: Boolean(item.disabled),
+      hasSidecars: Boolean(item.hasSidecars),
+      hasThemes: Boolean(item.hasThemes),
+      installedFrom: item.installedFrom || null,
+      repoUrl: repoUrl || null,
+      branch: reg.branch || 'main',
+      subpath: reg.subpath !== undefined ? reg.subpath : item.subpath || '',
+      adapter,
+      updateMode,
+      installedVersion,
+      installedSha: reg.installedSha || null,
+      installedAt: reg.installedAt || null,
+      lastCheckedAt: reg.lastCheckedAt || null,
+      latestVersion: reg.latestVersion || null,
+      latestSha: reg.latestSha || null,
+      latestDate: reg.latestDate || null,
+      latestSummary: reg.latestSummary || null,
+      latestUrl: reg.latestUrl || repoUrl || null,
+      status: reg.status || (repoUrl ? 'unknown' : 'untracked'),
+      lastError: reg.lastError || null,
+      skills: item.skills,
+      skillCount: item.skillCount
+    });
+  }
+
+  const categoryOrder = {
+    'external-plugin': 0,
+    'standalone-skill': 1,
+    'community-installer': 2,
+    'official': 3,
+    'self': 4
+  };
+  merged.sort((a, b) => {
+    const co = (categoryOrder[a.category] ?? 9) - (categoryOrder[b.category] ?? 9);
+    if (co !== 0) return co;
+    return a.displayName.localeCompare(b.displayName);
+  });
+
+  const externalItems = merged.filter((x) => x.category === 'external-plugin' || x.category === 'standalone-skill');
+  const trackableItems = merged.filter((x) => Boolean(x.repoUrl) && x.category !== 'official' && x.category !== 'self');
+  const updatesAvailable = trackableItems.filter((x) => x.status === 'update-available').length;
+  const checkErrors = trackableItems.filter((x) => x.status === 'error').length;
+
+  return {
+    summary: {
+      totalCount: merged.length,
+      externalPluginCount: merged.filter((x) => x.category === 'external-plugin').length,
+      standaloneSkillCount: merged.filter((x) => x.category === 'standalone-skill').length,
+      communityAndOfficialCount: merged.filter((x) => x.category === 'community-installer' || x.category === 'official' || x.category === 'self').length,
+      externalTotalCount: externalItems.length,
+      trackableCount: trackableItems.length,
+      updatesAvailable,
+      checkErrors
+    },
+    lastCheckAllAt: registry.lastCheckAllAt || null,
+    items: merged
+  };
+}

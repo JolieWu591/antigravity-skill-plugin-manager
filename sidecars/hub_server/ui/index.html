@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>扩展更新中心</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script src="/preload.js"></script>
+  </head>
+  <body>
+    <div id="app" class="hub-shell">
+      <header class="summary-card">
+        <div class="summary-top">
+          <div class="summary-title-group">
+            <img src="/logo.svg" alt="" class="hub-logo" />
+            <div>
+              <div class="summary-heading-row">
+                <h1 class="hub-title">外部扩展与技能更新中心</h1>
+                <span id="summary-pill" class="pill pill-neutral">加载中...</span>
+              </div>
+              <p id="summary-meta" class="summary-meta">正在扫描本机已安装的插件与独立 Skill...</p>
+            </div>
+          </div>
+          <div class="summary-actions">
+            <button id="btn-check-all" class="btn btn-secondary" type="button">检查全部更新</button>
+            <button id="btn-update-all" class="btn btn-primary" type="button" disabled>全部更新</button>
+            <button id="btn-open-add" class="btn btn-accent" type="button">+ 添加 GitHub 仓库</button>
+          </div>
+        </div>
+      </header>
+
+      <div id="reload-banner" class="reload-banner" hidden>
+        <span>更新 / 安装已完成！请按 <kbd>Ctrl+R</kbd>（或 视图 → 重新加载窗口）刷新 Antigravity 界面使变更生效。</span>
+        <button id="btn-dismiss-reload" class="btn-link" type="button">知道了</button>
+      </div>
+
+      <section class="toolbar">
+        <div id="filter-tabs" class="tabs" role="tablist">
+          <button class="tab active" data-tab="external" type="button">外部插件 <span class="tab-count" id="count-external">0</span></button>
+          <button class="tab" data-tab="skills" type="button">独立 Skill <span class="tab-count" id="count-skills">0</span></button>
+          <button class="tab" data-tab="managed" type="button">社区 / 官方托管 <span class="tab-count" id="count-managed">0</span></button>
+          <button class="tab" data-tab="all" type="button">全部 <span class="tab-count" id="count-all">0</span></button>
+        </div>
+        <div class="search-wrap">
+          <input id="search-input" class="search-input" type="search" placeholder="搜索插件、Skill 名称或仓库地址..." />
+        </div>
+      </section>
+
+      <main id="cards-container" class="cards-list"></main>
+
+      <aside id="job-drawer" class="job-drawer" hidden>
+        <div class="job-header">
+          <div class="job-title-row">
+            <span id="job-badge" class="pill pill-info">执行中</span>
+            <strong id="job-title">任务日志</strong>
+          </div>
+          <div class="job-controls">
+            <button id="btn-toggle-drawer" class="btn-link" type="button">收起</button>
+            <button id="btn-close-drawer" class="btn-link" type="button">关闭</button>
+          </div>
+        </div>
+        <pre id="job-logs" class="job-logs"></pre>
+      </aside>
+    </div>
+
+    <!-- Add GitHub Repo Modal -->
+    <div id="add-modal" class="modal-backdrop" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
+        <div class="modal-header">
+          <h2 id="add-modal-title">添加 GitHub 扩展 / Skill 仓库</h2>
+          <button id="btn-close-add" class="btn-link" type="button">✕</button>
+        </div>
+        <div class="modal-body">
+          <label class="field-label" for="add-repo-url">GitHub 仓库链接</label>
+          <div class="input-row">
+            <input id="add-repo-url" class="text-input" type="url" placeholder="https://github.com/owner/repo" />
+            <button id="btn-inspect-repo" class="btn btn-primary" type="button">扫描仓库</button>
+          </div>
+          <p class="field-hint">支持 Claude Code 插件、Antigravity 原生插件、Skill 集合或单个 SKILL.md 仓库。</p>
+
+          <div id="inspect-error" class="inline-error" hidden></div>
+
+          <div id="inspect-preview" class="inspect-preview" hidden>
+            <div class="preview-meta">
+              <div class="preview-row">
+                <span class="pill pill-info" id="preview-type-badge">type</span>
+                <strong id="preview-repo-name">repo</strong>
+                <span class="mono-muted" id="preview-version"></span>
+              </div>
+              <p id="preview-desc" class="preview-desc"></p>
+              <div id="preview-collision" class="inline-warn" hidden></div>
+            </div>
+
+            <div class="preview-options">
+              <div class="option-col">
+                <label class="field-label" for="install-mode">安装方式</label>
+                <select id="install-mode" class="text-input">
+                  <option value="plugin">打包为独立 Plugin（推荐，可在 Customizations 一键启停）</option>
+                  <option value="skills">安装为独立全局 Skill（写入 ~/.gemini/config/skills）</option>
+                </select>
+              </div>
+              <div class="option-col" id="plugin-name-wrap">
+                <label class="field-label" for="install-plugin-name">插件目录名</label>
+                <input id="install-plugin-name" class="text-input" type="text" />
+              </div>
+            </div>
+
+            <div class="preview-skills-header">
+              <span>发现 <strong id="preview-skill-count">0</strong> 个 Skill</span>
+              <button id="btn-toggle-all-skills" class="btn-link" type="button">全选 / 反选</button>
+            </div>
+            <div id="preview-skills-list" class="preview-skills-list"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-cancel-add" class="btn btn-secondary" type="button">取消</button>
+          <button id="btn-confirm-install" class="btn btn-primary" type="button" disabled>确认安装</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bind Source Modal -->
+    <div id="bind-modal" class="modal-backdrop" hidden>
+      <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="bind-modal-title">
+        <div class="modal-header">
+          <h2 id="bind-modal-title">绑定 GitHub 上游源</h2>
+          <button id="btn-close-bind" class="btn-link" type="button">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="field-hint">为 <strong id="bind-target-name"></strong> 绑定上游 GitHub 仓库后，即可一键检查更新与更新。</p>
+          <label class="field-label" for="bind-repo-url">GitHub 仓库链接</label>
+          <input id="bind-repo-url" class="text-input" type="url" placeholder="https://github.com/owner/repo" />
+          <label class="field-label" for="bind-branch">分支（可选，默认 main）</label>
+          <input id="bind-branch" class="text-input" type="text" placeholder="main" />
+          <label class="field-label" for="bind-subpath">子目录路径（可选，如 skills/my-skill）</label>
+          <input id="bind-subpath" class="text-input" type="text" placeholder="留空表示仓库根目录" />
+          <div id="bind-error" class="inline-error" hidden></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-cancel-bind" class="btn btn-secondary" type="button">取消</button>
+          <button id="btn-confirm-bind" class="btn btn-primary" type="button">保存并检查更新</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
