@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { existsSync, cpSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { syncDirectoryInPlace } from './sidecars/hub_server/lib/installer.mjs';
 import { execFileAsync, resolveAgyExe } from './sidecars/hub_server/lib/paths.mjs';
 import { moveToRecycleBin } from './sidecars/hub_server/lib/recycle.mjs';
 
-export const PACKAGE_VERSION = '1.0.1';
+export const PACKAGE_VERSION = '1.0.2';
 export const PLUGIN_DIR_NAME = 'extension-hub';
 export const RUNTIME_ENTRIES = ['plugin.json', 'README.md', 'LICENSE', 'assets', 'sidecars'];
 
@@ -91,7 +92,7 @@ export async function installPlugin({ targetDir = DEFAULT_TARGET_DIR, skipValida
     }
   }
 
-  const stagingDir = join(parentDir, `.staging-${PLUGIN_DIR_NAME}-${process.pid}-${Date.now()}`);
+  const stagingDir = join(tmpdir(), `ext-hub-staging-${process.pid}-${Date.now()}`);
   mkdirSync(stagingDir, { recursive: true });
 
   try {
@@ -120,7 +121,7 @@ export async function installPlugin({ targetDir = DEFAULT_TARGET_DIR, skipValida
       } catch {
         // Antigravity may hold an active directory handle on the live plugin folder on Windows.
         // Back up a full snapshot to the Recycle Bin, then overwrite files in place.
-        const backupDir = join(parentDir, `.backup-${PLUGIN_DIR_NAME}-${process.pid}-${Date.now()}`);
+        const backupDir = join(tmpdir(), `ext-hub-backup-${process.pid}-${Date.now()}`);
         cpSync(resolvedTarget, backupDir, { recursive: true, force: true });
         const recBak = await moveToRecycleBin(backupDir);
         backedUpToRecycleBin = Boolean(recBak?.moved);
@@ -137,7 +138,7 @@ export async function installPlugin({ targetDir = DEFAULT_TARGET_DIR, skipValida
         inPlaceFallback = true;
       }
     } else {
-      cpSync(stagingDir, resolvedTarget, { recursive: true, force: true });
+      await syncDirectoryInPlace(stagingDir, resolvedTarget);
       await moveToRecycleBin(stagingDir).catch(() => {});
     }
 

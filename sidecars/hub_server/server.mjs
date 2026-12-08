@@ -11,7 +11,7 @@ import { scanInventory } from './lib/scanner.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(__dirname, 'ui');
 const ASSETS_LOGO = path.resolve(__dirname, '../../assets/logo.svg');
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 
 function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
