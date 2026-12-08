@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileAsync, resolveAgyExe } from './sidecars/hub_server/lib/paths.mjs';
 import { moveToRecycleBin } from './sidecars/hub_server/lib/recycle.mjs';
 
-export const PACKAGE_VERSION = '1.0.0';
+export const PACKAGE_VERSION = '1.0.1';
 export const PLUGIN_DIR_NAME = 'extension-hub';
 export const RUNTIME_ENTRIES = ['plugin.json', 'README.md', 'LICENSE', 'assets', 'sidecars'];
 

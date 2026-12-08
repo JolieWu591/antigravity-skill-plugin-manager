@@ -163,7 +163,7 @@ test('6. install.mjs deploys pure runtime entries and cleanly uninstalls to Recy
   try {
     const res = await installPlugin({ targetDir, skipValidate: true });
     assert.equal(res.ok, true);
-    assert.equal(res.version, '1.0.0');
+    assert.equal(res.version, '1.0.1');
 
     const deployedEntries = fs.readdirSync(targetDir).sort();
     assert.deepEqual(deployedEntries, [...RUNTIME_ENTRIES].sort());

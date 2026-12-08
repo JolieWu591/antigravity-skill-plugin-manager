@@ -329,6 +329,88 @@ function assembleNativePluginFromSkillPack(srcDir, outPkgDir, { pluginName, repo
   return { pluginName: safeName, version: manifest.version, copiedCount };
 }
 
+export function backupExistingDir(srcDir, dataDir, label) {
+  if (!srcDir || !fs.existsSync(srcDir)) return null;
+  const backupsRoot = path.join(dataDir, 'backups');
+  fs.mkdirSync(backupsRoot, { recursive: true });
+  const backupDir = path.join(backupsRoot, `${sanitizeSlug(label)}-${Date.now()}`);
+  fs.cpSync(srcDir, backupDir, { recursive: true });
+  return backupDir;
+}
+
+function collectObsoleteEntriesBottomUp(srcDir, dstDir, rel = '', out = []) {
+  if (!fs.existsSync(dstDir)) return out;
+  const entries = fs.readdirSync(dstDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const childRel = rel ? path.join(rel, entry.name) : entry.name;
+    const srcChild = path.join(srcDir, childRel);
+    const dstChild = path.join(dstDir, entry.name);
+    const isDir = entry.isDirectory() && !entry.isSymbolicLink();
+
+    if (!fs.existsSync(srcChild)) {
+      if (isDir) {
+        collectObsoleteEntriesBottomUp(srcDir, dstChild, childRel, out);
+      }
+      out.push({ path: dstChild, isDir });
+    } else if (isDir) {
+      collectObsoleteEntriesBottomUp(srcDir, dstChild, childRel, out);
+    }
+  }
+  return out;
+}
+
+export async function syncDirectoryInPlace(srcDir, dstDir, onLog = () => {}) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  fs.cpSync(srcDir, dstDir, { recursive: true, force: true });
+
+  const obsolete = collectObsoleteEntriesBottomUp(srcDir, dstDir);
+  let removedCount = 0;
+  for (const entry of obsolete) {
+    if (!fs.existsSync(entry.path)) continue;
+    try {
+      await moveToRecycleBin(entry.path);
+      removedCount += 1;
+    } catch (err) {
+      onLog(`提示：清理旧项 ${path.basename(entry.path)} 时被占用跳过（不影响使用）: ${err.message}`);
+    }
+  }
+  return { synced: true, removedCount };
+}
+
+async function replaceLiveDirectorySafely({ srcPkgDir, liveDir, dataDir, label, isPlugin, onLog }) {
+  if (fs.existsSync(liveDir)) {
+    const backupDir = backupExistingDir(liveDir, dataDir, label);
+    onLog(`已创建可恢复备份: ${backupDir}`);
+    let recycledWhole = false;
+    try {
+      await moveToRecycleBin(liveDir);
+      recycledWhole = true;
+    } catch {
+      onLog('检测到目录正被 Antigravity 监听占用，已保留完整备份并切换为原位安全同步...');
+    }
+
+    if (recycledWhole) {
+      if (isPlugin) {
+        await runAgyInstallWithRetry(srcPkgDir, onLog);
+      } else {
+        fs.cpSync(srcPkgDir, liveDir, { recursive: true });
+      }
+    } else {
+      await syncDirectoryInPlace(srcPkgDir, liveDir, onLog);
+      if (isPlugin) {
+        await runAgyValidate(liveDir, false);
+      }
+    }
+    return;
+  }
+
+  if (isPlugin) {
+    await runAgyInstallWithRetry(srcPkgDir, onLog);
+  } else {
+    fs.cpSync(srcPkgDir, liveDir, { recursive: true });
+  }
+}
+
 export async function runAgyValidate(pkgDir, strict = false) {
   const agyExe = resolveAgyExe();
   if (!agyExe) {
@@ -433,13 +515,16 @@ export async function updateItem(dataDir, itemKey, onLog = () => {}) {
     onLog('校验通过（0 errors）');
 
     const liveDir = path.join(PLUGINS_DIR, item.id);
-    if (fs.existsSync(liveDir)) {
-      onLog('[4/5] 将旧版插件移入 Windows 回收站（可恢复备份）...');
-      await moveToRecycleBin(liveDir);
-    }
-
-    onLog('[5/5] 调用 agy plugin install 安装新版本...');
-    await runAgyInstallWithRetry(pkgDir, onLog);
+    onLog('[4/5] 备份旧版并安全更新目录...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir,
+      dataDir,
+      label: `plugin-${item.id}`,
+      isPlugin: true,
+      onLog
+    });
+    onLog('[5/5] 校验与记录更新状态...');
 
     upsertRegistryItem(dataDir, itemKey, {
       kind: 'plugin',
@@ -476,13 +561,16 @@ export async function updateItem(dataDir, itemKey, onLog = () => {}) {
   }
 
   const targetDir = item.path || path.join(GLOBAL_SKILLS_DIR, item.id);
-  if (fs.existsSync(targetDir)) {
-    onLog('[3/5] 将旧版 Skill 移入 Windows 回收站（可恢复备份）...');
-    await moveToRecycleBin(targetDir);
-  }
-
-  onLog('[4/5] 写入新版 Skill 目录...');
-  fs.cpSync(srcSkillDir, targetDir, { recursive: true });
+  onLog('[3/5] 备份旧版并安全更新 Skill 目录...');
+  await replaceLiveDirectorySafely({
+    srcPkgDir: srcSkillDir,
+    liveDir: targetDir,
+    dataDir,
+    label: `skill-${item.id}`,
+    isPlugin: false,
+    onLog
+  });
+  onLog('[4/5] 目录同步完成');
 
   onLog('[5/5] 更新本地追踪记录...');
   upsertRegistryItem(dataDir, itemKey, {
@@ -563,13 +651,15 @@ export async function installFromGitHub(dataDir, payload, onLog = () => {}) {
     await runAgyValidate(pkgDir, false);
 
     const existingLive = path.join(PLUGINS_DIR, pluginName);
-    if (fs.existsSync(existingLive)) {
-      onLog(`检测到同名已装插件 ${pluginName}，移入 Windows 回收站备份...`);
-      await moveToRecycleBin(existingLive);
-    }
-
-    onLog('[4/4] 调用 agy plugin install 完成安装...');
-    await runAgyInstallWithRetry(pkgDir, onLog);
+    onLog('[4/4] 备份旧版并完成安装...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir: existingLive,
+      dataDir,
+      label: `plugin-${pluginName}`,
+      isPlugin: true,
+      onLog
+    });
 
     const regKey = `plugin:${pluginName}`;
     upsertRegistryItem(dataDir, regKey, {
@@ -618,11 +708,14 @@ export async function installFromGitHub(dataDir, payload, onLog = () => {}) {
     const skillName = sanitizeSlug(rel === '.' ? fm.name || parsed.repo : path.basename(srcSkillDir));
     const destDir = path.join(GLOBAL_SKILLS_DIR, skillName);
 
-    if (fs.existsSync(destDir)) {
-      onLog(`检测到同名 Skill ${skillName}，旧版移入 Windows 回收站...`);
-      await moveToRecycleBin(destDir);
-    }
-    fs.cpSync(srcSkillDir, destDir, { recursive: true });
+    await replaceLiveDirectorySafely({
+      srcPkgDir: srcSkillDir,
+      liveDir: destDir,
+      dataDir,
+      label: `skill-${skillName}`,
+      isPlugin: false,
+      onLog
+    });
     const regKey = `skill:${skillName}`;
     upsertRegistryItem(dataDir, regKey, {
       kind: 'skill',

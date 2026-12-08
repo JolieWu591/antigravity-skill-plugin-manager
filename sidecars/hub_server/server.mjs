@@ -11,7 +11,7 @@ import { scanInventory } from './lib/scanner.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(__dirname, 'ui');
 const ASSETS_LOGO = path.resolve(__dirname, '../../assets/logo.svg');
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 
 function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -255,6 +255,36 @@ if (!isStandalone && hasSidecarSdkEnv) {
   sidecarApp.api('/api/bind-source', (data) => handleBindSource(data), 'POST');
 
   await sidecarApp.run();
+
+  const watchedPaths = [
+    path.join(__dirname, 'server.mjs'),
+    ...['paths.mjs', 'registry.mjs', 'scanner.mjs', 'github.mjs', 'recycle.mjs', 'installer.mjs'].map((f) =>
+      path.join(__dirname, 'lib', f)
+    )
+  ];
+  const readCodeSig = () =>
+    watchedPaths
+      .map((p) => {
+        try {
+          const st = fs.statSync(p);
+          return `${Math.floor(st.mtimeMs)}:${st.size}`;
+        } catch {
+          return 'missing';
+        }
+      })
+      .join('|');
+  const bootSig = readCodeSig();
+  const watchTimer = setInterval(async () => {
+    const curSig = readCodeSig();
+    if (curSig !== bootSig && !curSig.includes('missing')) {
+      clearInterval(watchTimer);
+      try {
+        await sidecarApp.close();
+      } catch {}
+      process.exit(0);
+    }
+  }, 3000);
+  if (typeof watchTimer.unref === 'function') watchTimer.unref();
 } else {
   const port = portFlag !== '' ? parseInt(portFlag, 10) : 0;
 
