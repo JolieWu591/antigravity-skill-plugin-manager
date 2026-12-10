@@ -20,6 +20,11 @@ const {
   readZipEntries
 } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'redskill.mjs')));
 const { loadRegistry, upsertRegistryItem } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'registry.mjs')));
+const {
+  assembleNativePluginFromClaudeMarketplace,
+  convertClaudeCommandToSkillMd,
+  discoverClaudeMarketplace
+} = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'installer.mjs')));
 const { moveToRecycleBin } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'recycle.mjs')));
 const { getPluginStatus, installPlugin, RUNTIME_ENTRIES, uninstallPlugin } = await import(
   pathToUrl(path.join(REPO_ROOT, 'install.mjs'))
@@ -216,7 +221,7 @@ test('6. install.mjs deploys pure runtime entries and cleanly uninstalls to Recy
   try {
     const res = await installPlugin({ targetDir, skipValidate: true });
     assert.equal(res.ok, true);
-    assert.equal(res.version, '1.1.0');
+    assert.equal(res.version, '1.2.0');
 
     const deployedEntries = fs.readdirSync(targetDir).sort();
     assert.deepEqual(deployedEntries, [...RUNTIME_ENTRIES].sort());
@@ -311,5 +316,238 @@ test('9. computeCompositeSha is deterministic and scanInventory tracks RedSkill 
     assert.ok(inv && inv.summary && typeof inv.summary.trackableCount === 'number');
   } finally {
     await recycleIfWindows(tmpDataDir);
+  }
+});
+
+test('10. convertClaudeCommandToSkillMd converts command markdown to slash-invocable SKILL.md', () => {
+  const rawCmd = [
+    '---',
+    'description: Run a full product discovery cycle',
+    'argument-hint: "<product or feature idea>"',
+    '---',
+    '',
+    '# /discover -- Full Discovery Cycle',
+    '',
+    'Step 1: Gather context.'
+  ].join('\n');
+
+  const converted = convertClaudeCommandToSkillMd(rawCmd, 'discover');
+  const fm = parseFrontmatter(converted);
+  assert.equal(fm.name, 'discover');
+  assert.equal(fm.description, 'Run a full product discovery cycle');
+  assert.equal(fm['disable-model-invocation'], 'true');
+  assert.equal(fm['argument-hint'], undefined);
+  assert.ok(converted.includes('# /discover -- Full Discovery Cycle'));
+  assert.ok(converted.includes('Step 1: Gather context.'));
+});
+
+test('11. discoverClaudeMarketplace skips moved stubs, dedupes overlapping commands, and guards traversal', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-mp-'));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, '.claude-plugin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, '.claude-plugin', 'marketplace.json'),
+      JSON.stringify({
+        name: 'demo-mp',
+        version: '2.3.0',
+        description: 'Demo marketplace',
+        owner: { name: 'Demo Author', email: 'demo@example.com', url: 'https://example.com' },
+        plugins: [
+          { name: 'alpha', source: './alpha', description: 'Alpha skills', category: 'product' },
+          { name: 'beta', source: './beta', description: 'Beta skills', category: 'product' },
+          {
+            name: 'moved-pkg',
+            source: './moved-pkg',
+            description: 'Moved to other/repo; the skills and commands here only say where each one went.'
+          },
+          { name: 'evil', source: '../outside', description: 'Traversal attempt' }
+        ]
+      }),
+      'utf8'
+    );
+
+    // alpha: 1 skill + 1 unique command + 1 overlapping command
+    fs.mkdirSync(path.join(tmpRepo, 'alpha', 'skills', 'idea-gen'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'alpha', 'skills', 'idea-gen', 'SKILL.md'),
+      '---\nname: idea-gen\ndescription: Generate ideas\n---\n# Idea Gen\n',
+      'utf8'
+    );
+    fs.mkdirSync(path.join(tmpRepo, 'alpha', 'commands'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'alpha', 'commands', 'discover.md'),
+      '---\ndescription: Discovery workflow\nargument-hint: "<idea>"\n---\n# /discover\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'alpha', 'commands', 'idea-gen.md'),
+      '---\ndescription: Overlapping command\n---\n# /idea-gen\n',
+      'utf8'
+    );
+
+    // beta: 1 skill
+    fs.mkdirSync(path.join(tmpRepo, 'beta', 'skills', 'prd-helper'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'beta', 'skills', 'prd-helper', 'SKILL.md'),
+      '---\nname: prd-helper\ndescription: Draft PRD\n---\n# PRD\n',
+      'utf8'
+    );
+
+    // moved stub: contains conflicting code-review skill that must be ignored
+    fs.mkdirSync(path.join(tmpRepo, 'moved-pkg', 'skills', 'code-review'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'moved-pkg', 'skills', 'code-review', 'SKILL.md'),
+      '---\nname: code-review\ndescription: Moved elsewhere\n---\n# Moved\n',
+      'utf8'
+    );
+
+    const discovered = discoverClaudeMarketplace(tmpRepo);
+    assert.ok(discovered);
+    assert.equal(discovered.name, 'demo-mp');
+    assert.equal(discovered.version, '2.3.0');
+    assert.equal(discovered.skippedPlugins.length, 1);
+    assert.equal(discovered.skippedPlugins[0].name, 'moved-pkg');
+    assert.equal(discovered.subPlugins.length, 2);
+
+    const names = discovered.flatItems.map((x) => x.dirName).sort();
+    assert.deepEqual(names, ['discover', 'idea-gen', 'prd-helper']);
+    assert.equal(discovered.flatItems.find((x) => x.dirName === 'idea-gen').kind, 'skill');
+    assert.equal(discovered.flatItems.find((x) => x.dirName === 'discover').kind, 'command');
+  } finally {
+    await recycleIfWindows(tmpRepo);
+  }
+});
+
+test('12. assembleNativePluginFromClaudeMarketplace produces schema-valid plugin and grouped metadata', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-mp-asm-'));
+  const srcRepo = path.join(tmpRoot, 'src');
+  const outPkg = path.join(tmpRoot, 'out', 'pm-skills');
+  try {
+    fs.mkdirSync(path.join(srcRepo, '.claude-plugin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(srcRepo, '.claude-plugin', 'marketplace.json'),
+      JSON.stringify({
+        name: 'pm-skills',
+        version: '2.3.0',
+        description: 'PM Skills Marketplace',
+        owner: { name: 'Paweł Huryn', email: 'pawel@example.com', url: 'https://www.productcompass.pm' },
+        plugins: [
+          { name: 'pm-product-discovery', source: './pm-product-discovery', description: 'Discovery', category: 'pm' }
+        ]
+      }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(srcRepo, 'pm-product-discovery', '.claude-plugin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(srcRepo, 'pm-product-discovery', '.claude-plugin', 'plugin.json'),
+      JSON.stringify({ name: 'pm-product-discovery', version: '2.3.0', description: 'Discovery' }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(srcRepo, 'pm-product-discovery', 'skills', 'brainstorm-ideas'), { recursive: true });
+    fs.writeFileSync(
+      path.join(srcRepo, 'pm-product-discovery', 'skills', 'brainstorm-ideas', 'SKILL.md'),
+      '---\nname: brainstorm-ideas\ndescription: Brainstorm ideas\n---\n# Brainstorm\n',
+      'utf8'
+    );
+    fs.mkdirSync(path.join(srcRepo, 'pm-product-discovery', 'commands'), { recursive: true });
+    fs.writeFileSync(
+      path.join(srcRepo, 'pm-product-discovery', 'commands', 'discover.md'),
+      '---\ndescription: Full discovery cycle\n---\n# /discover\n',
+      'utf8'
+    );
+
+    const res = assembleNativePluginFromClaudeMarketplace(srcRepo, outPkg, {
+      pluginName: 'pm-skills',
+      repoUrl: 'https://github.com/phuryn/pm-skills'
+    });
+
+    assert.equal(res.pluginName, 'pm-skills');
+    assert.equal(res.version, '2.3.0');
+    assert.equal(res.skillCount, 1);
+    assert.equal(res.commandCount, 1);
+    assert.equal(res.subPluginCount, 1);
+    assert.equal(res.marketplacePlugins.length, 1);
+    assert.equal(res.marketplacePlugins[0].name, 'pm-product-discovery');
+    assert.deepEqual(res.marketplacePlugins[0].skills, ['brainstorm-ideas']);
+    assert.deepEqual(res.marketplacePlugins[0].commands, ['discover']);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(outPkg, 'plugin.json'), 'utf8'));
+    assert.equal(manifest.displayName, 'PM Skills');
+    assert.equal(manifest.marketplacePlugins, undefined);
+    assert.equal(manifest.author.name, 'Paweł Huryn');
+    assert.equal(manifest.author.url, 'https://www.productcompass.pm');
+    assert.equal(manifest.author.email, undefined);
+    assert.equal(manifest.suggestedPrompts.length, 3);
+
+    const cmdSkill = fs.readFileSync(path.join(outPkg, 'skills', 'discover', 'SKILL.md'), 'utf8');
+    const cmdFm = parseFrontmatter(cmdSkill);
+    assert.equal(cmdFm.name, 'discover');
+    assert.equal(cmdFm['disable-model-invocation'], 'true');
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('13. scanInventory preserves marketplacePlugins and annotates skills with subPlugin and entryKind', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-mp-scan-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const pluginsDir = path.join(tmpRoot, 'plugins');
+  const pluginDir = path.join(pluginsDir, 'pm-skills');
+  try {
+    fs.mkdirSync(path.join(pluginDir, 'skills', 'brainstorm-ideas'), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, 'skills', 'discover'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginDir, 'plugin.json'),
+      JSON.stringify({
+        name: 'pm-skills',
+        displayName: 'PM Skills',
+        version: '2.3.0',
+        repository: 'https://github.com/phuryn/pm-skills'
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, 'skills', 'brainstorm-ideas', 'SKILL.md'),
+      '---\nname: brainstorm-ideas\ndescription: Brainstorm\n---\n# Brainstorm\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, 'skills', 'discover', 'SKILL.md'),
+      '---\nname: discover\ndescription: Discovery\ndisable-model-invocation: true\n---\n# /discover\n',
+      'utf8'
+    );
+
+    upsertRegistryItem(dataDir, 'plugin:pm-skills', {
+      kind: 'plugin',
+      id: 'pm-skills',
+      repoUrl: 'https://github.com/phuryn/pm-skills',
+      adapter: 'claude-marketplace',
+      updateMode: 'auto-update',
+      installedVersion: '2.3.0',
+      marketplacePlugins: [
+        {
+          name: 'pm-product-discovery',
+          description: 'Discovery',
+          version: '2.3.0',
+          category: 'pm',
+          skillCount: 1,
+          commandCount: 1,
+          skills: ['brainstorm-ideas'],
+          commands: ['discover']
+        }
+      ]
+    });
+
+    const inv = scanInventory(dataDir, { pluginsDir, globalSkillsDir: path.join(tmpRoot, 'g'), agentsSkillsDir: path.join(tmpRoot, 'a') });
+    const pm = inv.items.find((x) => x.key === 'plugin:pm-skills');
+    assert.ok(pm);
+    assert.equal(pm.adapter, 'claude-marketplace');
+    assert.equal(pm.marketplacePlugins.length, 1);
+    assert.equal(pm.skills.find((s) => s.name === 'brainstorm-ideas').subPlugin, 'pm-product-discovery');
+    assert.equal(pm.skills.find((s) => s.name === 'brainstorm-ideas').entryKind, 'skill');
+    assert.equal(pm.skills.find((s) => s.name === 'discover').subPlugin, 'pm-product-discovery');
+    assert.equal(pm.skills.find((s) => s.name === 'discover').entryKind, 'command');
+  } finally {
+    await recycleIfWindows(tmpRoot);
   }
 });

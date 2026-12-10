@@ -169,6 +169,28 @@ export async function checkItemUpdate(item, registryEntry = {}) {
       if (Array.isArray(manifest?.skills)) {
         latestSummary = `官方正式 ${manifest.skills.length} 个 Skill`;
       }
+    } else if (adapter === 'claude-marketplace') {
+      const manifest = await fetchRawJson(parsed.owner, parsed.repo, sha, '.claude-plugin/marketplace.json');
+      if (manifest?.version) {
+        latestVersion = String(manifest.version);
+      }
+      if (Array.isArray(manifest?.plugins)) {
+        const activePlugins = manifest.plugins.filter(
+          (p) => !/\bMoved to\b|\bonly say where each one went\b|\bdeprecated\b/i.test(String(p?.description || ''))
+        );
+        const installedSha = registryEntry.installedSha || item.installedSha || '';
+        const shaSame =
+          Boolean(installedSha) &&
+          (sha.toLowerCase().startsWith(installedSha.toLowerCase()) ||
+            installedSha.toLowerCase().startsWith(shortSha.toLowerCase()));
+        if (shaSame && Array.isArray(registryEntry.marketplacePlugins) && registryEntry.marketplacePlugins.length > 0) {
+          const skillSum = registryEntry.marketplacePlugins.reduce((acc, p) => acc + (p.skillCount || 0), 0);
+          const cmdSum = registryEntry.marketplacePlugins.reduce((acc, p) => acc + (p.commandCount || 0), 0);
+          latestSummary = `${registryEntry.marketplacePlugins.length} 个子插件 · ${skillSum} Skill + ${cmdSum} 命令`;
+        } else {
+          latestSummary = `官方 ${activePlugins.length} 个子插件合集`;
+        }
+      }
     } else if (adapter === 'native-plugin') {
       const manifest =
         (await fetchRawJson(parsed.owner, parsed.repo, sha, 'plugin.json')) ||

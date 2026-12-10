@@ -19,7 +19,7 @@ import { scanInventory } from './lib/scanner.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(__dirname, 'ui');
 const ASSETS_LOGO = path.resolve(__dirname, '../../assets/logo.svg');
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -145,6 +145,7 @@ async function handleCheck(data = {}) {
       branch: checkRes.branch || existing.branch || item.branch || 'main',
       subpath: checkRes.subpath ?? existing.subpath ?? item.subpath ?? '',
       redskillSkills: checkRes.redskillSkills ?? existing.redskillSkills ?? item.redskillSkills ?? null,
+      marketplacePlugins: existing.marketplacePlugins ?? item.marketplacePlugins ?? null,
       adapter: checkRes.adapter || existing.adapter || item.adapter,
       updateMode: existing.updateMode || item.updateMode,
       installedVersion: existing.installedVersion || item.installedVersion || null,

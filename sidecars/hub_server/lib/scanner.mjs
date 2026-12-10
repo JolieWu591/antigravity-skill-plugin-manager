@@ -103,16 +103,16 @@ function readSkillsUnderDir(skillsDir) {
   return skills.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function scanPluginsOnDisk(configJson) {
-  if (!fs.existsSync(PLUGINS_DIR)) return [];
+function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
+  if (!fs.existsSync(pluginsDir)) return [];
   const configPlugins = configJson?.plugins && typeof configJson.plugins === 'object' ? configJson.plugins : {};
-  const entries = fs.readdirSync(PLUGINS_DIR, { withFileTypes: true });
+  const entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
   const results = [];
 
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     const dir = entry.name;
-    const fullPath = path.join(PLUGINS_DIR, dir);
+    const fullPath = path.join(pluginsDir, dir);
     const manifest =
       safeReadJson(path.join(fullPath, 'plugin.json')) ||
       safeReadJson(path.join(fullPath, '.antigravity-plugin', 'plugin.json')) ||
@@ -172,7 +172,11 @@ function scanPluginsOnDisk(configJson) {
   return results;
 }
 
-function scanStandaloneSkillsOnDisk(skillLock) {
+function scanStandaloneSkillsOnDisk(
+  skillLock,
+  globalSkillsDir = GLOBAL_SKILLS_DIR,
+  agentsSkillsDir = AGENTS_SKILLS_DIR
+) {
   const lockSkills = skillLock?.skills && typeof skillLock.skills === 'object' ? skillLock.skills : {};
   const map = new Map();
 
@@ -241,18 +245,22 @@ function scanStandaloneSkillsOnDisk(skillLock) {
     }
   };
 
-  visitRoot(GLOBAL_SKILLS_DIR, '~/.gemini/config/skills');
-  visitRoot(AGENTS_SKILLS_DIR, '~/.agents/skills');
+  visitRoot(globalSkillsDir, '~/.gemini/config/skills');
+  visitRoot(agentsSkillsDir, '~/.agents/skills');
 
   return Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export function scanInventory(dataDir) {
+export function scanInventory(dataDir, opts = {}) {
   const configJson = safeReadJson(CONFIG_JSON_PATH);
   const skillLock = safeReadJson(SKILL_LOCK_PATH);
 
-  const diskPlugins = scanPluginsOnDisk(configJson);
-  const diskSkills = scanStandaloneSkillsOnDisk(skillLock);
+  const diskPlugins = scanPluginsOnDisk(configJson, opts.pluginsDir || PLUGINS_DIR);
+  const diskSkills = scanStandaloneSkillsOnDisk(
+    skillLock,
+    opts.globalSkillsDir || GLOBAL_SKILLS_DIR,
+    opts.agentsSkillsDir || AGENTS_SKILLS_DIR
+  );
   const registry = seedKnownItems(dataDir, diskPlugins);
 
   const merged = [];
@@ -279,14 +287,39 @@ export function scanInventory(dataDir) {
             : 'untracked');
     const adapter = reg.adapter || item.defaultAdapter;
     const installedVersion = item.version || reg.installedVersion || null;
+    const marketplacePlugins = Array.isArray(reg.marketplacePlugins) ? reg.marketplacePlugins : null;
+    const subPluginBySkill = new Map();
+    const entryKindBySkill = new Map();
+    if (marketplacePlugins) {
+      for (const sp of marketplacePlugins) {
+        if (!sp || !sp.name) continue;
+        for (const sName of sp.skills || []) {
+          subPluginBySkill.set(sName, sp.name);
+          entryKindBySkill.set(sName, 'skill');
+        }
+        for (const cName of sp.commands || []) {
+          subPluginBySkill.set(cName, sp.name);
+          entryKindBySkill.set(cName, 'command');
+        }
+      }
+    }
+
     const annotatedSkills = (item.skills || []).map((s) => {
       const rs = redskillSkills?.[s.dirName] || redskillSkills?.[s.name] || null;
-      if (!rs) return s;
+      const subPlugin = subPluginBySkill.get(s.dirName) || subPluginBySkill.get(s.name) || null;
+      const entryKind = entryKindBySkill.get(s.dirName) || entryKindBySkill.get(s.name) || null;
+      const mpExtra = subPlugin || entryKind ? { subPlugin, entryKind } : {};
+      if (!rs && !subPlugin && !entryKind) return s;
       return {
         ...s,
-        installedVersion: rs.installedVersion || null,
-        latestVersion: rs.latestVersion || null,
-        updateStatus: rs.status || null
+        ...mpExtra,
+        ...(rs
+          ? {
+              installedVersion: rs.installedVersion || null,
+              latestVersion: rs.latestVersion || null,
+              updateStatus: rs.status || null
+            }
+          : {})
       };
     });
 
@@ -309,6 +342,7 @@ export function scanInventory(dataDir) {
       branch: reg.branch || 'main',
       subpath: reg.subpath !== undefined ? reg.subpath : item.subpath || '',
       redskillSkills,
+      marketplacePlugins,
       adapter,
       updateMode,
       installedVersion,

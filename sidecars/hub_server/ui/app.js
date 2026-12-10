@@ -9,6 +9,7 @@ const state = {
   activeTab: 'external',
   search: '',
   expandedCards: new Set(),
+  expandedSubPlugins: new Set(),
   busyKeys: new Set(),
   checkingAll: false,
   addSourceTab: 'github',
@@ -189,6 +190,7 @@ function filterItems(items) {
       item.id,
       item.description,
       item.repoUrl || '',
+      ...(item.marketplacePlugins || []).flatMap((sp) => [sp.name, sp.description || '']),
       ...(item.skills || []).map((s) => s.name)
     ]
       .join(' ')
@@ -202,7 +204,7 @@ function getCategoryBadge(item) {
     if (item.sourceType === 'redskill') {
       return '<span class="pill pill-info">外部插件 · RedSkill</span>';
     }
-    return item.adapter === 'claude-plugin'
+    return item.adapter === 'claude-plugin' || item.adapter === 'claude-marketplace'
       ? '<span class="pill pill-info">外部插件 · Claude转换</span>'
       : '<span class="pill pill-info">外部插件</span>';
   }
@@ -308,22 +310,76 @@ function renderCards() {
       const latestText = [latestVer, latestSha].filter(Boolean).join(' ') || '尚未检测';
       const tracked = hasTrackedUpstream(item);
 
-      const skillsHtml =
-        expanded && item.skills?.length
-          ? `<div class="skills-drawer">${item.skills
-              .map((s) => {
-                let verPill = '';
-                if (s.installedVersion || s.latestVersion) {
-                  const hasUpd = s.updateStatus === 'update-available' && s.latestVersion;
-                  const txt = hasUpd
-                    ? `v${s.installedVersion || '?'} → v${s.latestVersion}`
-                    : `v${s.installedVersion || s.latestVersion}`;
-                  verPill = `<span class="skill-ver-pill ${hasUpd ? 'is-outdated' : ''}">${escapeHtml(txt)}</span>`;
-                }
-                return `<div class="skill-chip"><span class="skill-chip-name">${escapeHtml(s.name)}${verPill}</span><span class="skill-chip-desc" title="${escapeHtml(s.description)}">${escapeHtml(s.description || '无描述')}</span></div>`;
-              })
-              .join('')}</div>`
-          : '';
+      const renderSkillChip = (s) => {
+        let verPill = '';
+        if (s.installedVersion || s.latestVersion) {
+          const hasUpd = s.updateStatus === 'update-available' && s.latestVersion;
+          const txt = hasUpd
+            ? `v${s.installedVersion || '?'} → v${s.latestVersion}`
+            : `v${s.installedVersion || s.latestVersion}`;
+          verPill = `<span class="skill-ver-pill ${hasUpd ? 'is-outdated' : ''}">${escapeHtml(txt)}</span>`;
+        }
+        const isCmd = s.entryKind === 'command';
+        const cmdPill = isCmd ? '<span class="skill-cmd-pill">/命令</span>' : '';
+        const label = isCmd ? `/${s.name}` : s.name;
+        return `<div class="skill-chip"><span class="skill-chip-name">${escapeHtml(label)}${cmdPill}${verPill}</span><span class="skill-chip-desc" title="${escapeHtml(s.description)}">${escapeHtml(s.description || '无描述')}</span></div>`;
+      };
+
+      const hasMarketplace = Array.isArray(item.marketplacePlugins) && item.marketplacePlugins.length > 0;
+      const searchQ = state.search.trim().toLowerCase();
+      let skillsHtml = '';
+      if (expanded && hasMarketplace) {
+        const allSubKeys = item.marketplacePlugins.map((sp) => `${item.key}::${sp.name}`);
+        const allSubExpanded = allSubKeys.length > 0 && allSubKeys.every((sk) => state.expandedSubPlugins.has(sk));
+        const skillMap = new Map((item.skills || []).map((s) => [s.dirName || s.name, s]));
+        const subCardsHtml = item.marketplacePlugins
+          .map((sp) => {
+            const subKey = `${item.key}::${sp.name}`;
+            const memberNames = [...(sp.skills || []), ...(sp.commands || [])];
+            const memberSkills = memberNames.map((n) => skillMap.get(n)).filter(Boolean);
+            const searchMatchesMember =
+              Boolean(searchQ) &&
+              memberSkills.some(
+                (s) =>
+                  s.name.toLowerCase().includes(searchQ) ||
+                  (s.description || '').toLowerCase().includes(searchQ)
+              );
+            const subExpanded = state.expandedSubPlugins.has(subKey) || searchMatchesMember;
+            const cmdBadge =
+              sp.commandCount > 0 ? `<span class="pill pill-info">${sp.commandCount} /命令</span>` : '';
+            const innerGrid = subExpanded
+              ? `<div class="subplugin-body"><div class="skills-drawer">${memberSkills.map(renderSkillChip).join('')}</div></div>`
+              : '';
+            return `<div class="subplugin-card">
+              <button type="button" class="subplugin-header" data-action="toggle-subplugin" data-subkey="${escapeHtml(subKey)}">
+                <div class="subplugin-header-main">
+                  <div class="subplugin-title-row">
+                    <span class="subplugin-name">${escapeHtml(sp.name)}</span>
+                    <span class="pill pill-neutral">${sp.skillCount} Skill</span>
+                    ${cmdBadge}
+                  </div>
+                  ${sp.description ? `<div class="subplugin-desc">${escapeHtml(sp.description)}</div>` : ''}
+                </div>
+                <span class="subplugin-chevron">${subExpanded ? '▴' : '▾'}</span>
+              </button>
+              ${innerGrid}
+            </div>`;
+          })
+          .join('');
+        skillsHtml = `<div class="subplugins-drawer">
+          <div class="subplugins-toolbar">
+            <span>共 ${item.marketplacePlugins.length} 个独立子插件（点击子插件展开内含 Skill 与斜杠命令）</span>
+            <button type="button" class="btn-link" data-action="toggle-all-subplugins" data-key="${escapeHtml(item.key)}">${allSubExpanded ? '收起全部' : '展开全部'}</button>
+          </div>
+          ${subCardsHtml}
+        </div>`;
+      } else if (expanded && item.skills?.length) {
+        skillsHtml = `<div class="skills-drawer">${item.skills.map(renderSkillChip).join('')}</div>`;
+      }
+
+      const toggleLabel = hasMarketplace
+        ? `${item.marketplacePlugins.length} 个子插件 · ${item.skillCount} 项 ${expanded ? '▴' : '▾'}`
+        : `${item.skillCount} 个 Skill ${expanded ? '▴' : '▾'}`;
 
       const locText = item.locations?.length ? item.locations.join(' + ') : '';
       const errorLine =
@@ -360,7 +416,7 @@ function renderCards() {
           ${locText ? `<span class="meta-chip">路径: <code>${escapeHtml(locText)}</code></span>` : ''}
           ${
             item.skillCount > 0
-              ? `<button class="btn-link" data-action="toggle-skills" data-key="${escapeHtml(item.key)}" type="button">${item.skillCount} 个 Skill ${expanded ? '▴' : '▾'}</button>`
+              ? `<button class="btn-link" data-action="toggle-skills" data-key="${escapeHtml(item.key)}" type="button">${escapeHtml(toggleLabel)}</button>`
               : ''
           }
           ${sourceLinkHtml}
@@ -554,13 +610,18 @@ async function inspectRepo() {
 
     els.previewSkillCount.textContent = data.skills.length;
     els.previewSkillsList.innerHTML = data.skills
-      .map(
-        (s) => `
+      .map((s) => {
+        const subTag =
+          data.detectedType === 'claude-marketplace' && s.subPlugin
+            ? `<span class="pill pill-neutral">[${escapeHtml(s.subPlugin)}]</span> `
+            : '';
+        const cmdTag = s.kind === 'command' ? ' <span class="skill-cmd-pill">/命令</span>' : '';
+        return `
       <label class="preview-skill-item">
         <input type="checkbox" class="preview-skill-cb" value="${escapeHtml(s.relPath)}" checked />
-        <span><strong>${escapeHtml(s.name)}</strong> <span class="mono-muted">${escapeHtml(s.relPath)}</span></span>
-      </label>`
-      )
+        <span>${subTag}<strong>${escapeHtml(s.name)}</strong>${cmdTag} <span class="mono-muted">${escapeHtml(s.relPath)}</span></span>
+      </label>`;
+      })
       .join('');
 
     els.inspectPreview.hidden = false;
@@ -881,6 +942,22 @@ els.cardsContainer.addEventListener('click', (e) => {
   if (action === 'toggle-skills') {
     if (state.expandedCards.has(key)) state.expandedCards.delete(key);
     else state.expandedCards.add(key);
+    renderCards();
+  } else if (action === 'toggle-subplugin') {
+    const subKey = btn.dataset.subkey;
+    if (subKey) {
+      if (state.expandedSubPlugins.has(subKey)) state.expandedSubPlugins.delete(subKey);
+      else state.expandedSubPlugins.add(subKey);
+      renderCards();
+    }
+  } else if (action === 'toggle-all-subplugins') {
+    const item = state.inventory?.items?.find((i) => i.key === key);
+    const subKeys = (item?.marketplacePlugins || []).map((sp) => `${key}::${sp.name}`);
+    const allOpen = subKeys.length > 0 && subKeys.every((sk) => state.expandedSubPlugins.has(sk));
+    for (const sk of subKeys) {
+      if (allOpen) state.expandedSubPlugins.delete(sk);
+      else state.expandedSubPlugins.add(sk);
+    }
     renderCards();
   } else if (action === 'check') {
     void checkSingle(key);

@@ -89,6 +89,273 @@ function findSkillDirsRecursive(rootDir, baseDir = rootDir, depth = 0, out = [])
   return out;
 }
 
+const STUB_MARKETPLACE_PLUGIN_RE = /\bMoved to\b|\bonly say where each one went\b|\bdeprecated\b/i;
+
+function isMovedOrStubMarketplacePlugin(entry, subManifest) {
+  const text = `${entry?.description || ''}\n${subManifest?.description || ''}`;
+  return STUB_MARKETPLACE_PLUGIN_RE.test(text);
+}
+
+function formatDisplayName(slug, fallback) {
+  if (slug === 'pm-skills') return 'PM Skills';
+  if (slug === 'mattpocock-skills') return 'Matt Pocock Skills';
+  return fallback || slug;
+}
+
+export function convertClaudeCommandToSkillMd(rawMarkdown, cmdSlug) {
+  const fm = parseFrontmatter(rawMarkdown || '');
+  const body = String(rawMarkdown || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+  let description = fm.description ? String(fm.description).trim() : '';
+  if (!description) {
+    const headingMatch = body.match(/^#+\s+(.+)$/m);
+    description = headingMatch ? headingMatch[1].trim() : `Slash workflow /${cmdSlug}`;
+  }
+  return [
+    '---',
+    `name: ${cmdSlug}`,
+    `description: ${JSON.stringify(description)}`,
+    'disable-model-invocation: true',
+    '---',
+    '',
+    body.trimStart()
+  ].join('\n');
+}
+
+export function discoverClaudeMarketplace(srcDir, { includeStubs = false } = {}) {
+  const mpPath = path.join(srcDir, '.claude-plugin', 'marketplace.json');
+  const mp = readJsonSafe(mpPath);
+  if (!mp || !Array.isArray(mp.plugins)) {
+    return null;
+  }
+
+  const resolvedSrc = path.resolve(srcDir);
+  const subPlugins = [];
+  const skippedPlugins = [];
+  const rawSkills = [];
+  const rawCommands = [];
+
+  for (const entry of mp.plugins) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawSource = String(entry.source || entry.name || '').trim();
+    if (!rawSource) continue;
+    const cleanSource = rawSource.replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!cleanSource || cleanSource.includes('..')) {
+      continue;
+    }
+    const subDir = path.resolve(srcDir, ...cleanSource.split('/'));
+    if (subDir !== resolvedSrc && !subDir.startsWith(`${resolvedSrc}${path.sep}`)) {
+      continue;
+    }
+    if (!fs.existsSync(subDir)) continue;
+
+    const subManifest = readJsonSafe(path.join(subDir, '.claude-plugin', 'plugin.json')) || {};
+    const subName = String(entry.name || subManifest.name || path.basename(subDir)).trim();
+    const subDesc = String(entry.description || subManifest.description || '').trim();
+    const subVer = subManifest.version ? String(subManifest.version) : mp.version ? String(mp.version) : null;
+    const subCategory = String(entry.category || '').trim() || null;
+
+    if (!includeStubs && isMovedOrStubMarketplacePlugin(entry, subManifest)) {
+      skippedPlugins.push({ name: subName, description: subDesc });
+      continue;
+    }
+
+    const foundSkills = findSkillDirsRecursive(path.join(subDir, 'skills'), srcDir).map((s) => ({
+      ...s,
+      kind: 'skill',
+      subPlugin: subName
+    }));
+
+    const commandsDir = path.join(subDir, 'commands');
+    const foundCommands = [];
+    if (fs.existsSync(commandsDir)) {
+      const files = fs
+        .readdirSync(commandsDir, { withFileTypes: true })
+        .filter((f) => f.isFile() && /\.md$/i.test(f.name))
+        .map((f) => f.name)
+        .sort((a, b) => a.localeCompare(b));
+      for (const file of files) {
+        const fullPath = path.join(commandsDir, file);
+        const slug = sanitizeSlug(file.replace(/\.md$/i, ''));
+        const rawText = fs.readFileSync(fullPath, 'utf8');
+        const fm = parseFrontmatter(rawText);
+        const relPath = path.relative(srcDir, fullPath).replace(/\\/g, '/');
+        foundCommands.push({
+          name: slug,
+          dirName: slug,
+          relPath,
+          description: fm.description || `Slash workflow /${slug}`,
+          fullPath,
+          kind: 'command',
+          subPlugin: subName
+        });
+      }
+    }
+
+    rawSkills.push(...foundSkills);
+    rawCommands.push(...foundCommands);
+    subPlugins.push({
+      name: subName,
+      description: subDesc,
+      version: subVer,
+      category: subCategory,
+      skills: foundSkills,
+      commands: foundCommands
+    });
+  }
+
+  // Register all active skill slugs first so overlapping commands (e.g. draft-nda) yield to the skill
+  const usedSlugs = new Set();
+  const dedupedSkills = [];
+  for (const s of rawSkills) {
+    if (usedSlugs.has(s.dirName)) continue;
+    usedSlugs.add(s.dirName);
+    dedupedSkills.push(s);
+  }
+
+  const dedupedCommands = [];
+  for (const c of rawCommands) {
+    if (usedSlugs.has(c.dirName)) continue;
+    usedSlugs.add(c.dirName);
+    dedupedCommands.push(c);
+  }
+
+  const keptCommandsSet = new Set(dedupedCommands);
+  const keptSkillsSet = new Set(dedupedSkills);
+  const activeSubPlugins = subPlugins.map((sp) => ({
+    ...sp,
+    skills: sp.skills.filter((s) => keptSkillsSet.has(s)),
+    commands: sp.commands.filter((c) => keptCommandsSet.has(c))
+  }));
+
+  const flatItems = [];
+  for (const sp of activeSubPlugins) {
+    flatItems.push(...sp.skills, ...sp.commands);
+  }
+
+  return {
+    manifest: mp,
+    name: sanitizeSlug(mp.name || path.basename(srcDir)),
+    version: mp.version ? String(mp.version) : null,
+    description: mp.description || '',
+    owner: mp.owner || null,
+    subPlugins: activeSubPlugins,
+    skippedPlugins,
+    flatItems
+  };
+}
+
+export function assembleNativePluginFromClaudeMarketplace(srcDir, outPkgDir, overrides = {}) {
+  const mp = discoverClaudeMarketplace(srcDir);
+  if (!mp || mp.flatItems.length === 0) {
+    throw new Error('No valid skills or commands found in Claude Marketplace');
+  }
+
+  const pluginName = sanitizeSlug(overrides.pluginName || mp.name || path.basename(outPkgDir));
+  const skillsOutDir = path.join(outPkgDir, 'skills');
+  fs.mkdirSync(skillsOutDir, { recursive: true });
+
+  const ownerUrl = mp.owner?.url && /^https:\/\//i.test(String(mp.owner.url)) ? String(mp.owner.url) : undefined;
+  const authorObj = mp.owner?.name
+    ? {
+        name: String(mp.owner.name),
+        ...(ownerUrl ? { url: ownerUrl } : {})
+      }
+    : undefined;
+  const homepageUrl = overrides.homepage || ownerUrl || undefined;
+
+  const nativeManifest = {
+    $schema: 'https://antigravity.google/schemas/v1/plugin.json',
+    name: pluginName,
+    displayName: overrides.displayName || formatDisplayName(pluginName, mp.manifest.displayName || mp.name),
+    version: String(mp.version || overrides.version || '1.0.0'),
+    description:
+      overrides.description ||
+      mp.description ||
+      `Installed from ${overrides.repoUrl || 'GitHub'}`,
+    ...(authorObj ? { author: authorObj } : {}),
+    ...(homepageUrl ? { homepage: homepageUrl } : {}),
+    ...(overrides.repoUrl ? { repository: overrides.repoUrl } : {})
+  };
+
+  if (pluginName === 'pm-skills') {
+    nativeManifest.suggestedPrompts = [
+      'Run /discover to walk through a full product discovery cycle for my idea',
+      'Run /write-prd to draft a structured Product Requirements Document',
+      'Run /strategy to build a 9-section Product Strategy Canvas'
+    ];
+  }
+
+  writeJsonNoBom(path.join(outPkgDir, 'plugin.json'), nativeManifest);
+
+  const readmePath = path.join(srcDir, 'README.md');
+  if (fs.existsSync(readmePath)) {
+    fs.copyFileSync(readmePath, path.join(outPkgDir, 'README.md'));
+  }
+
+  const selectedSet =
+    Array.isArray(overrides.selectedRelPaths) && overrides.selectedRelPaths.length > 0
+      ? new Set(overrides.selectedRelPaths.map((r) => String(r).replace(/^\.\//, '').replace(/\/+$/, '')))
+      : null;
+
+  let copiedCount = 0;
+  let skillCount = 0;
+  let commandCount = 0;
+  const marketplacePlugins = [];
+
+  for (const sp of mp.subPlugins) {
+    const spSkills = [];
+    const spCommands = [];
+
+    for (const s of sp.skills) {
+      if (selectedSet && !selectedSet.has(s.relPath)) continue;
+      const destDir = path.join(skillsOutDir, s.dirName);
+      fs.cpSync(s.fullPath, destDir, { recursive: true });
+      spSkills.push(s.dirName);
+      copiedCount += 1;
+      skillCount += 1;
+    }
+
+    for (const c of sp.commands) {
+      if (selectedSet && !selectedSet.has(c.relPath)) continue;
+      const destDir = path.join(skillsOutDir, c.dirName);
+      fs.mkdirSync(destDir, { recursive: true });
+      const rawCmd = fs.readFileSync(c.fullPath, 'utf8');
+      fs.writeFileSync(path.join(destDir, 'SKILL.md'), convertClaudeCommandToSkillMd(rawCmd, c.dirName), 'utf8');
+      spCommands.push(c.dirName);
+      copiedCount += 1;
+      commandCount += 1;
+    }
+
+    if (spSkills.length > 0 || spCommands.length > 0) {
+      marketplacePlugins.push({
+        name: sp.name,
+        description: sp.description,
+        version: sp.version || nativeManifest.version,
+        category: sp.category,
+        skillCount: spSkills.length,
+        commandCount: spCommands.length,
+        skills: spSkills,
+        commands: spCommands
+      });
+    }
+  }
+
+  if (copiedCount === 0) {
+    throw new Error('No valid skills or commands were assembled from Claude Marketplace');
+  }
+
+  return {
+    pluginName,
+    version: nativeManifest.version,
+    copiedCount,
+    skillCount,
+    commandCount,
+    subPluginCount: marketplacePlugins.length,
+    marketplacePlugins,
+    skippedPlugins: mp.skippedPlugins
+  };
+}
+
 function checkSkillCollision(skillName) {
   const inGlobal = fs.existsSync(path.join(GLOBAL_SKILLS_DIR, skillName));
   const inAgents = fs.existsSync(path.join(AGENTS_SKILLS_DIR, skillName));
@@ -129,12 +396,15 @@ export async function inspectGitHubRepo(rawUrl, dataDir, onLog = () => {}) {
     readJsonSafe(path.join(srcDir, '.antigravity-plugin', 'plugin.json')) ||
     readJsonSafe(path.join(srcDir, 'plugin.json'));
   const claudePlugin = readJsonSafe(path.join(srcDir, '.claude-plugin', 'plugin.json'));
+  const claudeMarketplace = !claudePlugin ? discoverClaudeMarketplace(srcDir) : null;
 
   let detectedType = 'skill-pack';
   let suggestedName = sanitizeSlug(parsed.repo);
   let version = null;
   let description = '';
   let skills = [];
+  let marketplacePlugins = null;
+  let skippedPlugins = null;
 
   if (parsed.subpath) {
     const subFull = path.join(srcDir, ...parsed.subpath.split('/'));
@@ -188,6 +458,21 @@ export async function inspectGitHubRepo(rawUrl, dataDir, onLog = () => {}) {
       const found = findSkillDirsRecursive(path.join(srcDir, 'skills'), srcDir);
       skills = found.map((s) => ({ ...s, collision: checkSkillCollision(s.name) }));
     }
+  } else if (skills.length === 0 && claudeMarketplace) {
+    detectedType = 'claude-marketplace';
+    suggestedName = claudeMarketplace.name;
+    version = claudeMarketplace.version;
+    description = claudeMarketplace.description;
+    marketplacePlugins = claudeMarketplace.subPlugins.map((sp) => ({
+      name: sp.name,
+      description: sp.description,
+      version: sp.version,
+      category: sp.category,
+      skillCount: sp.skills.length,
+      commandCount: sp.commands.length
+    }));
+    skippedPlugins = claudeMarketplace.skippedPlugins;
+    skills = claudeMarketplace.flatItems.map((s) => ({ ...s, collision: checkSkillCollision(s.name) }));
   } else if (skills.length === 0 && fs.existsSync(path.join(srcDir, 'SKILL.md'))) {
     detectedType = 'single-skill';
     const fm = parseFrontmatter(fs.readFileSync(path.join(srcDir, 'SKILL.md'), 'utf8'));
@@ -233,6 +518,8 @@ export async function inspectGitHubRepo(rawUrl, dataDir, onLog = () => {}) {
     version,
     description,
     pluginCollision,
+    marketplacePlugins,
+    skippedPlugins,
     skills,
     stagingSrcDir: srcDir
   };
@@ -496,131 +783,158 @@ export async function updateItem(dataDir, itemKey, onLog = () => {}) {
   const srcDir = path.join(stagingBase, 'src');
   fs.mkdirSync(stagingBase, { recursive: true });
 
-  onLog(`[1/5] 正在拉取最新代码 ${parsed.repoUrl} (${item.branch || 'main'})...`);
-  const cloneArgs = ['clone', '--depth', '1'];
-  if (item.branch) {
-    cloneArgs.push('--branch', item.branch);
-  }
-  cloneArgs.push(parsed.repoUrl, srcDir);
-  await execFileAsync(gitExe, cloneArgs, { timeout: 60000 });
+  try {
+    onLog(`[1/5] 正在拉取最新代码 ${parsed.repoUrl} (${item.branch || 'main'})...`);
+    const cloneArgs = ['clone', '--depth', '1'];
+    if (item.branch) {
+      cloneArgs.push('--branch', item.branch);
+    }
+    cloneArgs.push(parsed.repoUrl, srcDir);
+    await execFileAsync(gitExe, cloneArgs, { timeout: 60000 });
 
-  const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
-  const shortSha = shaOut.trim();
-  const { sha: fullSha } = await getRemoteHeadSha(parsed.repoUrl, item.branch);
-  onLog(`已拉取最新提交: ${shortSha}`);
+    const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
+    const shortSha = shaOut.trim();
+    const { sha: fullSha } = await getRemoteHeadSha(parsed.repoUrl, item.branch);
+    onLog(`已拉取最新提交: ${shortSha}`);
 
-  if (item.kind === 'plugin') {
-    let pkgDir = srcDir;
-    let newVersion = item.installedVersion || '1.0.0';
+    if (item.kind === 'plugin') {
+      let pkgDir = srcDir;
+      let newVersion = item.installedVersion || '1.0.0';
+      let marketplacePlugins = null;
+      let latestSummary = null;
 
-    if (item.adapter === 'claude-plugin' || fs.existsSync(path.join(srcDir, '.claude-plugin', 'plugin.json'))) {
-      onLog('[2/5] 检测到 Claude 插件结构，正在扁平化组装原生 Antigravity 插件...');
-      pkgDir = path.join(stagingBase, 'pkg', item.id);
-      const assembled = assembleNativePluginFromClaude(srcDir, pkgDir, {
-        pluginName: item.id,
-        repoUrl: parsed.repoUrl
+      if (item.adapter === 'claude-plugin' || fs.existsSync(path.join(srcDir, '.claude-plugin', 'plugin.json'))) {
+        onLog('[2/5] 检测到 Claude 插件结构，正在扁平化组装原生 Antigravity 插件...');
+        pkgDir = path.join(stagingBase, 'pkg', item.id);
+        const assembled = assembleNativePluginFromClaude(srcDir, pkgDir, {
+          pluginName: item.id,
+          repoUrl: parsed.repoUrl
+        });
+        newVersion = assembled.version;
+        onLog(`已组装 ${assembled.copiedCount} 个 Skill（版本 ${newVersion}）`);
+      } else if (
+        item.adapter === 'claude-marketplace' ||
+        fs.existsSync(path.join(srcDir, '.claude-plugin', 'marketplace.json'))
+      ) {
+        onLog('[2/5] 检测到 Claude Marketplace 结构，正在聚合并转换 Skill 与斜杠命令...');
+        pkgDir = path.join(stagingBase, 'pkg', item.id);
+        const assembled = assembleNativePluginFromClaudeMarketplace(srcDir, pkgDir, {
+          pluginName: item.id,
+          repoUrl: parsed.repoUrl
+        });
+        newVersion = assembled.version;
+        marketplacePlugins = assembled.marketplacePlugins;
+        latestSummary = `${assembled.subPluginCount} 个子插件 · ${assembled.skillCount} Skill + ${assembled.commandCount} 命令`;
+        if (assembled.skippedPlugins.length > 0) {
+          onLog(`已自动跳过迁移占位包: ${assembled.skippedPlugins.map((p) => p.name).join(', ')}`);
+        }
+        onLog(`已组装 ${latestSummary}（版本 ${newVersion}）`);
+      } else if (item.adapter === 'skill-pack' && !fs.existsSync(path.join(srcDir, 'plugin.json'))) {
+        onLog('[2/5] 正在从 Skill 集合组装原生 Antigravity 插件...');
+        pkgDir = path.join(stagingBase, 'pkg', item.id);
+        const assembled = assembleNativePluginFromSkillPack(srcDir, pkgDir, {
+          pluginName: item.id,
+          repoUrl: parsed.repoUrl,
+          version: item.latestVersion || item.installedVersion || '1.0.0',
+          description: item.description
+        });
+        newVersion = assembled.version;
+        onLog(`已组装 ${assembled.copiedCount} 个 Skill`);
+      } else {
+        onLog('[2/5] 使用原生插件目录进行预检...');
+        const m = readJsonSafe(path.join(srcDir, 'plugin.json')) || readJsonSafe(path.join(srcDir, '.antigravity-plugin', 'plugin.json'));
+        if (m?.version) newVersion = String(m.version);
+      }
+
+      onLog('[3/5] 执行 agy plugin validate 校验新版本...');
+      await runAgyValidate(pkgDir, false);
+      onLog('校验通过（0 errors）');
+
+      const liveDir = path.join(PLUGINS_DIR, item.id);
+      onLog('[4/5] 备份旧版并安全更新目录...');
+      await replaceLiveDirectorySafely({
+        srcPkgDir: pkgDir,
+        liveDir,
+        dataDir,
+        label: `plugin-${item.id}`,
+        isPlugin: true,
+        onLog
       });
-      newVersion = assembled.version;
-      onLog(`已组装 ${assembled.copiedCount} 个 Skill（版本 ${newVersion}）`);
-    } else if (item.adapter === 'skill-pack' && !fs.existsSync(path.join(srcDir, 'plugin.json'))) {
-      onLog('[2/5] 正在从 Skill 集合组装原生 Antigravity 插件...');
-      pkgDir = path.join(stagingBase, 'pkg', item.id);
-      const assembled = assembleNativePluginFromSkillPack(srcDir, pkgDir, {
-        pluginName: item.id,
+      onLog('[5/5] 校验与记录更新状态...');
+
+      upsertRegistryItem(dataDir, itemKey, {
+        kind: 'plugin',
+        id: item.id,
         repoUrl: parsed.repoUrl,
-        version: item.latestVersion || item.installedVersion || '1.0.0',
-        description: item.description
+        branch: item.branch || 'main',
+        adapter: item.adapter,
+        updateMode: 'auto-update',
+        ...(marketplacePlugins ? { marketplacePlugins } : {}),
+        ...(latestSummary ? { latestSummary } : {}),
+        installedVersion: newVersion,
+        installedSha: shortSha,
+        installedAt: new Date().toISOString(),
+        lastCheckedAt: new Date().toISOString(),
+        latestVersion: newVersion,
+        latestSha: shortSha,
+        latestFullSha: fullSha,
+        status: 'up-to-date',
+        lastError: null
       });
-      newVersion = assembled.version;
-      onLog(`已组装 ${assembled.copiedCount} 个 Skill`);
-    } else {
-      onLog('[2/5] 使用原生插件目录进行预检...');
-      const m = readJsonSafe(path.join(srcDir, 'plugin.json')) || readJsonSafe(path.join(srcDir, '.antigravity-plugin', 'plugin.json'));
-      if (m?.version) newVersion = String(m.version);
+
+      onLog(`更新完成：${item.id} -> v${newVersion} (${shortSha})`);
+      return { updated: true, key: itemKey, version: newVersion, sha: shortSha };
     }
 
-    onLog('[3/5] 执行 agy plugin validate 校验新版本...');
-    await runAgyValidate(pkgDir, false);
-    onLog('校验通过（0 errors）');
+    // Standalone skill update
+    onLog('[2/5] 校验上游 SKILL.md...');
+    const srcSkillDir = item.subpath
+      ? path.join(srcDir, ...item.subpath.split('/'))
+      : fs.existsSync(path.join(srcDir, 'SKILL.md'))
+        ? srcDir
+        : path.join(srcDir, 'skills', item.id);
 
-    const liveDir = path.join(PLUGINS_DIR, item.id);
-    onLog('[4/5] 备份旧版并安全更新目录...');
+    if (!fs.existsSync(path.join(srcSkillDir, 'SKILL.md'))) {
+      throw new Error(`在仓库 ${item.subpath || '.'} 下未找到 SKILL.md`);
+    }
+
+    const targetDir = item.path || path.join(GLOBAL_SKILLS_DIR, item.id);
+    onLog('[3/5] 备份旧版并安全更新 Skill 目录...');
     await replaceLiveDirectorySafely({
-      srcPkgDir: pkgDir,
-      liveDir,
+      srcPkgDir: srcSkillDir,
+      liveDir: targetDir,
       dataDir,
-      label: `plugin-${item.id}`,
-      isPlugin: true,
+      label: `skill-${item.id}`,
+      isPlugin: false,
       onLog
     });
-    onLog('[5/5] 校验与记录更新状态...');
+    onLog('[4/5] 目录同步完成');
 
+    onLog('[5/5] 更新本地追踪记录...');
     upsertRegistryItem(dataDir, itemKey, {
-      kind: 'plugin',
+      kind: 'skill',
       id: item.id,
       repoUrl: parsed.repoUrl,
       branch: item.branch || 'main',
-      adapter: item.adapter,
+      subpath: item.subpath || '',
+      adapter: 'single-skill',
       updateMode: 'auto-update',
-      installedVersion: newVersion,
       installedSha: shortSha,
       installedAt: new Date().toISOString(),
       lastCheckedAt: new Date().toISOString(),
-      latestVersion: newVersion,
       latestSha: shortSha,
       latestFullSha: fullSha,
       status: 'up-to-date',
       lastError: null
     });
 
-    onLog(`更新完成：${item.id} -> v${newVersion} (${shortSha})`);
-    return { updated: true, key: itemKey, version: newVersion, sha: shortSha };
+    onLog(`更新完成：${item.id} (${shortSha})`);
+    return { updated: true, key: itemKey, sha: shortSha };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
   }
-
-  // Standalone skill update
-  onLog('[2/5] 校验上游 SKILL.md...');
-  const srcSkillDir = item.subpath
-    ? path.join(srcDir, ...item.subpath.split('/'))
-    : fs.existsSync(path.join(srcDir, 'SKILL.md'))
-      ? srcDir
-      : path.join(srcDir, 'skills', item.id);
-
-  if (!fs.existsSync(path.join(srcSkillDir, 'SKILL.md'))) {
-    throw new Error(`在仓库 ${item.subpath || '.'} 下未找到 SKILL.md`);
-  }
-
-  const targetDir = item.path || path.join(GLOBAL_SKILLS_DIR, item.id);
-  onLog('[3/5] 备份旧版并安全更新 Skill 目录...');
-  await replaceLiveDirectorySafely({
-    srcPkgDir: srcSkillDir,
-    liveDir: targetDir,
-    dataDir,
-    label: `skill-${item.id}`,
-    isPlugin: false,
-    onLog
-  });
-  onLog('[4/5] 目录同步完成');
-
-  onLog('[5/5] 更新本地追踪记录...');
-  upsertRegistryItem(dataDir, itemKey, {
-    kind: 'skill',
-    id: item.id,
-    repoUrl: parsed.repoUrl,
-    branch: item.branch || 'main',
-    subpath: item.subpath || '',
-    adapter: 'single-skill',
-    updateMode: 'auto-update',
-    installedSha: shortSha,
-    installedAt: new Date().toISOString(),
-    lastCheckedAt: new Date().toISOString(),
-    latestSha: shortSha,
-    latestFullSha: fullSha,
-    status: 'up-to-date',
-    lastError: null
-  });
-
-  onLog(`更新完成：${item.id} (${shortSha})`);
-  return { updated: true, key: itemKey, sha: shortSha };
 }
 
 export async function installFromGitHub(dataDir, payload, onLog = () => {}) {
@@ -633,144 +947,169 @@ export async function installFromGitHub(dataDir, payload, onLog = () => {}) {
   const srcDir = path.join(stagingBase, 'src');
   fs.mkdirSync(stagingBase, { recursive: true });
 
-  onLog(`[1/4] 正在克隆 ${parsed.repoUrl}...`);
-  const cloneArgs = ['clone', '--depth', '1'];
-  if (branch) cloneArgs.push('--branch', branch);
-  cloneArgs.push(parsed.repoUrl, srcDir);
-  await execFileAsync(gitExe, cloneArgs, { timeout: 60000 });
+  try {
+    onLog(`[1/4] 正在克隆 ${parsed.repoUrl}...`);
+    const cloneArgs = ['clone', '--depth', '1'];
+    if (branch) cloneArgs.push('--branch', branch);
+    cloneArgs.push(parsed.repoUrl, srcDir);
+    await execFileAsync(gitExe, cloneArgs, { timeout: 60000 });
 
-  const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
-  const { stdout: branchOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
-  const shortSha = shaOut.trim();
-  const resolvedBranch = branch || branchOut.trim() || 'main';
+    const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
+    const { stdout: branchOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
+    const shortSha = shaOut.trim();
+    const resolvedBranch = branch || branchOut.trim() || 'main';
 
-  if (mode === 'plugin') {
-    const pluginName = sanitizeSlug(payload.pluginName || parsed.repo);
-    const pkgDir = path.join(stagingBase, 'pkg', pluginName);
-    let adapter = 'native-plugin';
-    let version = '1.0.0';
+    if (mode === 'plugin') {
+      const pluginName = sanitizeSlug(payload.pluginName || parsed.repo);
+      const pkgDir = path.join(stagingBase, 'pkg', pluginName);
+      let adapter = 'native-plugin';
+      let version = '1.0.0';
+      let marketplacePlugins = null;
+      let latestSummary = null;
 
-    if (fs.existsSync(path.join(srcDir, '.claude-plugin', 'plugin.json'))) {
-      adapter = 'claude-plugin';
-      onLog('[2/4] 转换 Claude 插件结构为 Antigravity 原生插件...');
-      const res = assembleNativePluginFromClaude(srcDir, pkgDir, {
-        pluginName,
-        repoUrl: parsed.repoUrl,
-        selectedRelPaths: payload.selectedSkills
+      if (fs.existsSync(path.join(srcDir, '.claude-plugin', 'plugin.json'))) {
+        adapter = 'claude-plugin';
+        onLog('[2/4] 转换 Claude 插件结构为 Antigravity 原生插件...');
+        const res = assembleNativePluginFromClaude(srcDir, pkgDir, {
+          pluginName,
+          repoUrl: parsed.repoUrl,
+          selectedRelPaths: payload.selectedSkills
+        });
+        version = res.version;
+      } else if (fs.existsSync(path.join(srcDir, '.claude-plugin', 'marketplace.json'))) {
+        adapter = 'claude-marketplace';
+        onLog('[2/4] 转换 Claude Marketplace 为 Antigravity 聚合插件...');
+        const res = assembleNativePluginFromClaudeMarketplace(srcDir, pkgDir, {
+          pluginName,
+          repoUrl: parsed.repoUrl,
+          selectedRelPaths: payload.selectedSkills
+        });
+        version = res.version;
+        marketplacePlugins = res.marketplacePlugins;
+        latestSummary = `${res.subPluginCount} 个子插件 · ${res.skillCount} Skill + ${res.commandCount} 命令`;
+        if (res.skippedPlugins.length > 0) {
+          onLog(`已自动跳过迁移占位包: ${res.skippedPlugins.map((p) => p.name).join(', ')}`);
+        }
+        onLog(`已组装 ${latestSummary}（版本 ${version}）`);
+      } else if (fs.existsSync(path.join(srcDir, 'plugin.json')) || fs.existsSync(path.join(srcDir, '.antigravity-plugin', 'plugin.json'))) {
+        adapter = 'native-plugin';
+        onLog('[2/4] 复制原生 Antigravity 插件结构...');
+        fs.cpSync(srcDir, pkgDir, { recursive: true });
+        const m = readJsonSafe(path.join(pkgDir, 'plugin.json')) || readJsonSafe(path.join(pkgDir, '.antigravity-plugin', 'plugin.json'));
+        if (m?.version) version = String(m.version);
+      } else {
+        adapter = 'skill-pack';
+        onLog('[2/4] 打包 Skill 集合为 Antigravity 原生插件...');
+        const res = assembleNativePluginFromSkillPack(srcDir, pkgDir, {
+          pluginName,
+          repoUrl: parsed.repoUrl,
+          selectedRelPaths: payload.selectedSkills
+        });
+        version = res.version;
+      }
+
+      onLog('[3/4] 校验插件包（agy plugin validate）...');
+      await runAgyValidate(pkgDir, false);
+
+      const existingLive = path.join(PLUGINS_DIR, pluginName);
+      onLog('[4/4] 备份旧版并完成安装...');
+      await replaceLiveDirectorySafely({
+        srcPkgDir: pkgDir,
+        liveDir: existingLive,
+        dataDir,
+        label: `plugin-${pluginName}`,
+        isPlugin: true,
+        onLog
       });
-      version = res.version;
-    } else if (fs.existsSync(path.join(srcDir, 'plugin.json')) || fs.existsSync(path.join(srcDir, '.antigravity-plugin', 'plugin.json'))) {
-      adapter = 'native-plugin';
-      onLog('[2/4] 复制原生 Antigravity 插件结构...');
-      fs.cpSync(srcDir, pkgDir, { recursive: true });
-      const m = readJsonSafe(path.join(pkgDir, 'plugin.json')) || readJsonSafe(path.join(pkgDir, '.antigravity-plugin', 'plugin.json'));
-      if (m?.version) version = String(m.version);
-    } else {
-      adapter = 'skill-pack';
-      onLog('[2/4] 打包 Skill 集合为 Antigravity 原生插件...');
-      const res = assembleNativePluginFromSkillPack(srcDir, pkgDir, {
-        pluginName,
+
+      const regKey = `plugin:${pluginName}`;
+      upsertRegistryItem(dataDir, regKey, {
+        kind: 'plugin',
+        id: pluginName,
         repoUrl: parsed.repoUrl,
-        selectedRelPaths: payload.selectedSkills
+        branch: resolvedBranch,
+        subpath: '',
+        adapter,
+        updateMode: 'auto-update',
+        ...(marketplacePlugins ? { marketplacePlugins } : {}),
+        ...(latestSummary ? { latestSummary } : {}),
+        installedVersion: version,
+        installedSha: shortSha,
+        installedAt: new Date().toISOString(),
+        lastCheckedAt: new Date().toISOString(),
+        latestVersion: version,
+        latestSha: shortSha,
+        status: 'up-to-date',
+        lastError: null
       });
-      version = res.version;
+
+      onLog(`安装成功：${pluginName} (v${version}, ${shortSha})`);
+      return { installed: true, key: regKey, mode: 'plugin', version, sha: shortSha, marketplacePlugins };
     }
 
-    onLog('[3/4] 校验插件包（agy plugin validate）...');
-    await runAgyValidate(pkgDir, false);
+    // mode === 'skills'
+    onLog('[2/4] 准备安装选中的独立 Skill...');
+    const selectedRels =
+      Array.isArray(payload.selectedSkills) && payload.selectedSkills.length > 0
+        ? payload.selectedSkills
+        : payload.subpath
+          ? [payload.subpath]
+          : findSkillDirsRecursive(srcDir, srcDir).map((s) => s.relPath);
 
-    const existingLive = path.join(PLUGINS_DIR, pluginName);
-    onLog('[4/4] 备份旧版并完成安装...');
-    await replaceLiveDirectorySafely({
-      srcPkgDir: pkgDir,
-      liveDir: existingLive,
-      dataDir,
-      label: `plugin-${pluginName}`,
-      isPlugin: true,
-      onLog
-    });
+    if (selectedRels.length === 0 && fs.existsSync(path.join(srcDir, 'SKILL.md'))) {
+      selectedRels.push('.');
+    }
 
-    const regKey = `plugin:${pluginName}`;
-    upsertRegistryItem(dataDir, regKey, {
-      kind: 'plugin',
-      id: pluginName,
-      repoUrl: parsed.repoUrl,
-      branch: resolvedBranch,
-      subpath: '',
-      adapter,
-      updateMode: 'auto-update',
-      installedVersion: version,
-      installedSha: shortSha,
-      installedAt: new Date().toISOString(),
-      lastCheckedAt: new Date().toISOString(),
-      latestVersion: version,
-      latestSha: shortSha,
-      status: 'up-to-date',
-      lastError: null
-    });
+    fs.mkdirSync(GLOBAL_SKILLS_DIR, { recursive: true });
+    const installedKeys = [];
 
-    onLog(`安装成功：${pluginName} (v${version}, ${shortSha})`);
-    return { installed: true, key: regKey, mode: 'plugin', version, sha: shortSha };
+    for (const rel of selectedRels) {
+      const srcSkillDir = rel === '.' ? srcDir : path.join(srcDir, ...rel.split('/'));
+      const skillMd = path.join(srcSkillDir, 'SKILL.md');
+      if (!fs.existsSync(skillMd)) continue;
+      const fm = parseFrontmatter(fs.readFileSync(skillMd, 'utf8'));
+      const skillName = sanitizeSlug(rel === '.' ? fm.name || parsed.repo : path.basename(srcSkillDir));
+      const destDir = path.join(GLOBAL_SKILLS_DIR, skillName);
+
+      await replaceLiveDirectorySafely({
+        srcPkgDir: srcSkillDir,
+        liveDir: destDir,
+        dataDir,
+        label: `skill-${skillName}`,
+        isPlugin: false,
+        onLog
+      });
+      const regKey = `skill:${skillName}`;
+      upsertRegistryItem(dataDir, regKey, {
+        kind: 'skill',
+        id: skillName,
+        repoUrl: parsed.repoUrl,
+        branch: resolvedBranch,
+        subpath: rel === '.' ? '' : rel,
+        adapter: 'single-skill',
+        updateMode: 'auto-update',
+        installedSha: shortSha,
+        installedAt: new Date().toISOString(),
+        lastCheckedAt: new Date().toISOString(),
+        latestSha: shortSha,
+        status: 'up-to-date',
+        lastError: null
+      });
+      installedKeys.push(regKey);
+      onLog(`已安装 Skill: ${skillName}`);
+    }
+
+    if (installedKeys.length === 0) {
+      throw new Error('未找到有效的 SKILL.md 可供安装');
+    }
+
+    onLog(`完成安装 ${installedKeys.length} 个独立 Skill`);
+    return { installed: true, keys: installedKeys, mode: 'skills', sha: shortSha };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
   }
-
-  // mode === 'skills'
-  onLog('[2/4] 准备安装选中的独立 Skill...');
-  const selectedRels =
-    Array.isArray(payload.selectedSkills) && payload.selectedSkills.length > 0
-      ? payload.selectedSkills
-      : payload.subpath
-        ? [payload.subpath]
-        : findSkillDirsRecursive(srcDir, srcDir).map((s) => s.relPath);
-
-  if (selectedRels.length === 0 && fs.existsSync(path.join(srcDir, 'SKILL.md'))) {
-    selectedRels.push('.');
-  }
-
-  fs.mkdirSync(GLOBAL_SKILLS_DIR, { recursive: true });
-  const installedKeys = [];
-
-  for (const rel of selectedRels) {
-    const srcSkillDir = rel === '.' ? srcDir : path.join(srcDir, ...rel.split('/'));
-    const skillMd = path.join(srcSkillDir, 'SKILL.md');
-    if (!fs.existsSync(skillMd)) continue;
-    const fm = parseFrontmatter(fs.readFileSync(skillMd, 'utf8'));
-    const skillName = sanitizeSlug(rel === '.' ? fm.name || parsed.repo : path.basename(srcSkillDir));
-    const destDir = path.join(GLOBAL_SKILLS_DIR, skillName);
-
-    await replaceLiveDirectorySafely({
-      srcPkgDir: srcSkillDir,
-      liveDir: destDir,
-      dataDir,
-      label: `skill-${skillName}`,
-      isPlugin: false,
-      onLog
-    });
-    const regKey = `skill:${skillName}`;
-    upsertRegistryItem(dataDir, regKey, {
-      kind: 'skill',
-      id: skillName,
-      repoUrl: parsed.repoUrl,
-      branch: resolvedBranch,
-      subpath: rel === '.' ? '' : rel,
-      adapter: 'single-skill',
-      updateMode: 'auto-update',
-      installedSha: shortSha,
-      installedAt: new Date().toISOString(),
-      lastCheckedAt: new Date().toISOString(),
-      latestSha: shortSha,
-      status: 'up-to-date',
-      lastError: null
-    });
-    installedKeys.push(regKey);
-    onLog(`已安装 Skill: ${skillName}`);
-  }
-
-  if (installedKeys.length === 0) {
-    throw new Error('未找到有效的 SKILL.md 可供安装');
-  }
-
-  onLog(`完成安装 ${installedKeys.length} 个独立 Skill`);
-  return { installed: true, keys: installedKeys, mode: 'skills', sha: shortSha };
 }
 
 function writeRedSkillEntriesToDir(entries, destDir, identifier, fallbackDesc = '') {
