@@ -24,7 +24,7 @@
           <div class="summary-actions">
             <button id="btn-check-all" class="btn btn-secondary" type="button">检查全部更新</button>
             <button id="btn-update-all" class="btn btn-primary" type="button" disabled>全部更新</button>
-            <button id="btn-open-add" class="btn btn-accent" type="button">+ 添加 GitHub 仓库</button>
+            <button id="btn-open-add" class="btn btn-accent" type="button">+ 添加扩展</button>
           </div>
         </div>
       </header>
@@ -63,58 +63,154 @@
       </aside>
     </div>
 
-    <!-- Add GitHub Repo Modal -->
+    <!-- Add Extension Modal -->
     <div id="add-modal" class="modal-backdrop" hidden>
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="add-modal-title">
         <div class="modal-header">
-          <h2 id="add-modal-title">添加 GitHub 扩展 / Skill 仓库</h2>
+          <h2 id="add-modal-title">添加外部扩展 / Skill</h2>
           <button id="btn-close-add" class="btn-link" type="button">✕</button>
         </div>
         <div class="modal-body">
-          <label class="field-label" for="add-repo-url">GitHub 仓库链接</label>
-          <div class="input-row">
-            <input id="add-repo-url" class="text-input" type="url" placeholder="https://github.com/owner/repo" />
-            <button id="btn-inspect-repo" class="btn btn-primary" type="button">扫描仓库</button>
+          <div id="add-source-tabs" class="tabs source-tabs" role="tablist">
+            <button class="tab active" data-source-tab="github" type="button">GitHub 仓库</button>
+            <button class="tab" data-source-tab="redskill" type="button">RedSkill 商店</button>
           </div>
-          <p class="field-hint">支持 Claude Code 插件、Antigravity 原生插件、Skill 集合或单个 SKILL.md 仓库。</p>
 
-          <div id="inspect-error" class="inline-error" hidden></div>
-
-          <div id="inspect-preview" class="inspect-preview" hidden>
-            <div class="preview-meta">
-              <div class="preview-row">
-                <span class="pill pill-info" id="preview-type-badge">type</span>
-                <strong id="preview-repo-name">repo</strong>
-                <span class="mono-muted" id="preview-version"></span>
-              </div>
-              <p id="preview-desc" class="preview-desc"></p>
-              <div id="preview-collision" class="inline-warn" hidden></div>
+          <div id="add-pane-github">
+            <label class="field-label" for="add-repo-url">GitHub 仓库链接</label>
+            <div class="input-row">
+              <input id="add-repo-url" class="text-input" type="url" placeholder="https://github.com/owner/repo" />
+              <button id="btn-inspect-repo" class="btn btn-primary" type="button">扫描仓库</button>
             </div>
+            <p class="field-hint">支持 Claude Code 插件、Antigravity 原生插件、Skill 集合或单个 SKILL.md 仓库。</p>
 
-            <div class="preview-options">
-              <div class="option-col">
-                <label class="field-label" for="install-mode">安装方式</label>
-                <select id="install-mode" class="text-input">
-                  <option value="plugin">打包为独立 Plugin（推荐，可在 Customizations 一键启停）</option>
-                  <option value="skills">安装为独立全局 Skill（写入 ~/.gemini/config/skills）</option>
-                </select>
-              </div>
-              <div class="option-col" id="plugin-name-wrap">
-                <label class="field-label" for="install-plugin-name">插件目录名</label>
-                <input id="install-plugin-name" class="text-input" type="text" />
-              </div>
-            </div>
+            <div id="inspect-error" class="inline-error" hidden></div>
 
-            <div class="preview-skills-header">
-              <span>发现 <strong id="preview-skill-count">0</strong> 个 Skill</span>
-              <button id="btn-toggle-all-skills" class="btn-link" type="button">全选 / 反选</button>
+            <div id="inspect-preview" class="inspect-preview" hidden>
+              <div class="preview-meta">
+                <div class="preview-row">
+                  <span class="pill pill-info" id="preview-type-badge">type</span>
+                  <strong id="preview-repo-name">repo</strong>
+                  <span class="mono-muted" id="preview-version"></span>
+                </div>
+                <p id="preview-desc" class="preview-desc"></p>
+                <div id="preview-collision" class="inline-warn" hidden></div>
+              </div>
+
+              <div class="preview-options">
+                <div class="option-col">
+                  <label class="field-label" for="install-mode">安装方式</label>
+                  <select id="install-mode" class="text-input">
+                    <option value="plugin">打包为独立 Plugin（推荐，可在 Customizations 一键启停）</option>
+                    <option value="skills">安装为独立全局 Skill（写入 ~/.gemini/config/skills）</option>
+                  </select>
+                </div>
+                <div class="option-col" id="plugin-name-wrap">
+                  <label class="field-label" for="install-plugin-name">插件目录名</label>
+                  <input id="install-plugin-name" class="text-input" type="text" />
+                </div>
+              </div>
+
+              <div class="preview-skills-header">
+                <span>发现 <strong id="preview-skill-count">0</strong> 个 Skill</span>
+                <button id="btn-toggle-all-skills" class="btn-link" type="button">全选 / 反选</button>
+              </div>
+              <div id="preview-skills-list" class="preview-skills-list"></div>
             </div>
-            <div id="preview-skills-list" class="preview-skills-list"></div>
+          </div>
+
+          <div id="add-pane-redskill" hidden>
+            <label class="field-label" for="rs-search-query">搜索 RedSkill 商店（可选）</label>
+            <div class="input-row">
+              <input id="rs-search-query" class="text-input" type="search" placeholder="输入关键词搜索，点击结果自动填入下方" />
+              <button id="btn-rs-search" class="btn btn-secondary" type="button">搜索</button>
+            </div>
+            <div id="rs-search-results" class="rs-search-results" hidden></div>
+
+            <label class="field-label" for="rs-identifiers">Skill Identifier（支持多个，逗号或换行分隔）</label>
+            <div class="input-row input-row-top">
+              <textarea id="rs-identifiers" class="text-input textarea-input" rows="2" placeholder="例如: skill-one, skill-two"></textarea>
+              <button id="btn-rs-inspect" class="btn btn-primary" type="button">扫描预检</button>
+            </div>
+            <p class="field-hint">所有安装包将强制校验 SHA-256 并进行安全审计，多个 Skill 可打包为同一 Plugin。</p>
+
+            <div id="rs-inspect-error" class="inline-error" hidden></div>
+
+            <div id="rs-inspect-preview" class="inspect-preview" hidden>
+              <div class="preview-options">
+                <div class="option-col">
+                  <label class="field-label" for="rs-install-mode">安装方式</label>
+                  <select id="rs-install-mode" class="text-input">
+                    <option value="plugin">打包为独立 Plugin（推荐，统一管理与更新）</option>
+                    <option value="skills">安装为独立全局 Skill</option>
+                  </select>
+                </div>
+                <div class="option-col" id="rs-plugin-name-wrap">
+                  <label class="field-label" for="rs-plugin-name">插件目录名</label>
+                  <input id="rs-plugin-name" class="text-input" type="text" />
+                </div>
+              </div>
+              <div id="rs-plugin-meta-wrap" class="preview-options">
+                <div class="option-col">
+                  <label class="field-label" for="rs-display-name">插件显示名</label>
+                  <input id="rs-display-name" class="text-input" type="text" placeholder="可选，默认同目录名" />
+                </div>
+                <div class="option-col">
+                  <label class="field-label" for="rs-plugin-desc">插件简介</label>
+                  <input id="rs-plugin-desc" class="text-input" type="text" placeholder="可选" />
+                </div>
+              </div>
+
+              <div id="rs-risky-wrap" class="inline-warn" hidden>
+                <label class="preview-skill-item">
+                  <input type="checkbox" id="rs-allow-risky" />
+                  <span>检测到包含脚本或非纯文档文件，我已确认安全并允许安装</span>
+                </label>
+              </div>
+              <div id="rs-collision" class="inline-warn" hidden></div>
+              <div id="rs-preview-list" class="preview-skills-list"></div>
+            </div>
           </div>
         </div>
         <div class="modal-footer">
           <button id="btn-cancel-add" class="btn btn-secondary" type="button">取消</button>
           <button id="btn-confirm-install" class="btn btn-primary" type="button" disabled>确认安装</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Manage RedSkill Pack Modal -->
+    <div id="manage-rs-modal" class="modal-backdrop" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="manage-rs-title">
+        <div class="modal-header">
+          <h2 id="manage-rs-title">管理 RedSkill 插件内 Skill</h2>
+          <button id="btn-close-manage-rs" class="btn-link" type="button">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="field-hint">正在管理 <strong id="manage-rs-target-name"></strong>。可勾选移除已有 Skill，或搜索 / 输入 identifier 追加新 Skill。</p>
+          <div class="preview-skills-header">
+            <span>当前已包含 Skill（勾选即移除）</span>
+          </div>
+          <div id="manage-rs-current-list" class="preview-skills-list"></div>
+
+          <label class="field-label" for="manage-rs-search-query">搜索 RedSkill 商店追加</label>
+          <div class="input-row">
+            <input id="manage-rs-search-query" class="text-input" type="search" placeholder="输入关键词搜索..." />
+            <button id="btn-manage-rs-search" class="btn btn-secondary" type="button">搜索</button>
+          </div>
+          <div id="manage-rs-search-results" class="rs-search-results" hidden></div>
+
+          <label class="field-label" for="manage-rs-add-ids">追加 Skill Identifier（逗号或换行分隔）</label>
+          <textarea id="manage-rs-add-ids" class="text-input textarea-input" rows="2" placeholder="输入要追加的 identifier，留空表示仅调整当前列表"></textarea>
+          <label class="preview-skill-item">
+            <input type="checkbox" id="manage-rs-allow-risky" />
+            <span>若追加的 Skill 含脚本/非文档文件，允许安装（默认仅放行纯文档）</span>
+          </label>
+          <div id="manage-rs-error" class="inline-error" hidden></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-cancel-manage-rs" class="btn btn-secondary" type="button">取消</button>
+          <button id="btn-confirm-manage-rs" class="btn btn-primary" type="button">保存并同步插件</button>
         </div>
       </div>
     </div>

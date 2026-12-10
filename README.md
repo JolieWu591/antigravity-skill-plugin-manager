@@ -12,9 +12,9 @@ Antigravity 原生侧边栏与辅助面板 UI 插件（本地插件目录名 `ex
 ## 核心能力
 
 - **全局盘点与软链去重**：自动扫描 `~/.gemini/config/plugins/`、`~/.gemini/config/skills/` 与 `~/.agents/skills/`，对 Junction 软链自动去重，并清晰区分外部插件、独立 Skill、社区专属插件与官方商店插件。
-- **零 API 限流查更新**：基于 `git ls-remote` 与 `raw.githubusercontent.com` 检查上游最新版本与 Commit，彻底避开 GitHub REST API 未认证限流。
+- **零 API 限流查更新**：GitHub 源基于 `git ls-remote` 与 `raw.githubusercontent.com` 检查最新版本与 Commit；RedSkill 商店源基于官方 manifest 检查版本与 SHA-256 变更。
 - **暂存校验 + 回收站安全原地更新**：更新前先在暂存区组装并通过 `agy plugin validate` 校验，再将旧版本安全移入 **Windows 回收站**（可随时恢复），绝不执行永久删除命令，也不会手改 `config.json`。
-- **粘贴 GitHub 链接一键安装**：自动识别 Claude Code 插件（如 `mattpocock/skills`）、Antigravity 原生插件、Skill 集合或单个 Skill，支持预览后一键安装。
+- **双源一键安装与合集管理**：支持粘贴 GitHub 链接自动识别安装，或从 **RedSkill 商店**搜索/输入多个 `identifier`（强制 SHA-256 校验、纯文档安全审计与缺失 Frontmatter 自动兼容）打包为独立原生 Plugin，并支持随时追加或移除合集内 Skill。
 
 ---
 

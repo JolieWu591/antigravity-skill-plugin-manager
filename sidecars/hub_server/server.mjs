@@ -3,15 +3,23 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkItemUpdate, parseGitHubUrl } from './lib/github.mjs';
-import { inspectGitHubRepo, installFromGitHub, updateItem } from './lib/installer.mjs';
+import {
+  inspectGitHubRepo,
+  inspectRedSkillIds,
+  installFromGitHub,
+  installFromRedSkill,
+  manageRedSkillPack,
+  updateItem
+} from './lib/installer.mjs';
 import { resolveDataDir } from './lib/paths.mjs';
+import { checkRedSkillItemUpdate, searchRedSkills } from './lib/redskill.mjs';
 import { loadRegistry, saveRegistry, upsertRegistryItem } from './lib/registry.mjs';
 import { scanInventory } from './lib/scanner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(__dirname, 'ui');
 const ASSETS_LOGO = path.resolve(__dirname, '../../assets/logo.svg');
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 
 function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -107,9 +115,14 @@ async function runWithConcurrency(items, limit, fn) {
 async function handleCheck(data = {}) {
   const inventory = scanInventory(dataDir);
   const targetKey = data?.key ? String(data.key) : null;
+  const isTrackable = (i) =>
+    (Boolean(i.repoUrl) ||
+      (i.sourceType === 'redskill' && i.redskillSkills && Object.keys(i.redskillSkills).length > 0)) &&
+    i.category !== 'official' &&
+    i.category !== 'self';
   const targets = targetKey
     ? inventory.items.filter((i) => i.key === targetKey)
-    : inventory.items.filter((i) => Boolean(i.repoUrl) && i.category !== 'official' && i.category !== 'self');
+    : inventory.items.filter(isTrackable);
 
   if (targetKey && targets.length === 0) {
     throw new Error(`未找到扩展: ${targetKey}`);
@@ -118,15 +131,20 @@ async function handleCheck(data = {}) {
   const reg = loadRegistry(dataDir);
   await runWithConcurrency(targets, 4, async (item) => {
     const existing = reg.items[item.key] || {};
-    const checkRes = await checkItemUpdate(item, existing);
+    const checkRes =
+      item.sourceType === 'redskill'
+        ? await checkRedSkillItemUpdate(item, existing)
+        : await checkItemUpdate(item, existing);
     reg.items[item.key] = {
       ...existing,
       key: item.key,
       kind: item.kind,
       id: item.id,
-      repoUrl: checkRes.repoUrl || existing.repoUrl || item.repoUrl,
+      sourceType: checkRes.sourceType || existing.sourceType || item.sourceType || (item.repoUrl ? 'github' : null),
+      repoUrl: checkRes.repoUrl !== undefined ? checkRes.repoUrl : existing.repoUrl || item.repoUrl || null,
       branch: checkRes.branch || existing.branch || item.branch || 'main',
       subpath: checkRes.subpath ?? existing.subpath ?? item.subpath ?? '',
+      redskillSkills: checkRes.redskillSkills ?? existing.redskillSkills ?? item.redskillSkills ?? null,
       adapter: checkRes.adapter || existing.adapter || item.adapter,
       updateMode: existing.updateMode || item.updateMode,
       installedVersion: existing.installedVersion || item.installedVersion || null,
@@ -137,7 +155,7 @@ async function handleCheck(data = {}) {
       latestFullSha: checkRes.latestFullSha ?? existing.latestFullSha ?? null,
       latestDate: checkRes.latestDate ?? existing.latestDate ?? null,
       latestSummary: checkRes.latestSummary ?? existing.latestSummary ?? null,
-      latestUrl: checkRes.latestUrl ?? existing.latestUrl ?? item.repoUrl,
+      latestUrl: checkRes.latestUrl ?? existing.latestUrl ?? item.repoUrl ?? null,
       status: checkRes.status,
       lastError: checkRes.lastError || null
     };
@@ -220,6 +238,26 @@ function handleStartInstallRepo(data = {}) {
   return { jobId: job.id };
 }
 
+function handleStartInstallRedSkill(data = {}) {
+  if (!data?.identifiers) {
+    throw new Error('缺少参数 identifiers');
+  }
+  const job = createJob(`安装 RedSkill ${data.pluginName || ''}`.trim(), async (onLog) => {
+    return installFromRedSkill(dataDir, data, onLog);
+  });
+  return { jobId: job.id };
+}
+
+function handleStartManageRedSkill(data = {}) {
+  if (!data?.key) {
+    throw new Error('缺少参数 key');
+  }
+  const job = createJob(`调整 ${data.key} Skill 列表`, async (onLog) => {
+    return manageRedSkillPack(dataDir, data, onLog);
+  });
+  return { jobId: job.id };
+}
+
 function handleGetJob(data = {}) {
   const id = String(data.id || '').trim();
   const job = jobs.get(id);
@@ -253,12 +291,16 @@ if (!isStandalone && hasSidecarSdkEnv) {
   sidecarApp.api('/api/inspect-repo', (data) => inspectGitHubRepo(data?.url, dataDir), 'POST');
   sidecarApp.api('/api/install-repo', (data) => handleStartInstallRepo(data), 'POST');
   sidecarApp.api('/api/bind-source', (data) => handleBindSource(data), 'POST');
+  sidecarApp.api('/api/redskill/search', (data) => searchRedSkills(data?.query, data?.limit), 'POST');
+  sidecarApp.api('/api/redskill/inspect', (data) => inspectRedSkillIds(data?.identifiers), 'POST');
+  sidecarApp.api('/api/redskill/install', (data) => handleStartInstallRedSkill(data), 'POST');
+  sidecarApp.api('/api/redskill/manage', (data) => handleStartManageRedSkill(data), 'POST');
 
   await sidecarApp.run();
 
   const watchedPaths = [
     path.join(__dirname, 'server.mjs'),
-    ...['paths.mjs', 'registry.mjs', 'scanner.mjs', 'github.mjs', 'recycle.mjs', 'installer.mjs'].map((f) =>
+    ...['paths.mjs', 'registry.mjs', 'scanner.mjs', 'github.mjs', 'redskill.mjs', 'recycle.mjs', 'installer.mjs'].map((f) =>
       path.join(__dirname, 'lib', f)
     )
   ];
@@ -365,6 +407,22 @@ if (!isStandalone && hasSidecarSdkEnv) {
           }
           if (url.pathname === '/api/bind-source') {
             sendJson(res, 200, await handleBindSource(data));
+            return;
+          }
+          if (url.pathname === '/api/redskill/search') {
+            sendJson(res, 200, await searchRedSkills(data?.query, data?.limit));
+            return;
+          }
+          if (url.pathname === '/api/redskill/inspect') {
+            sendJson(res, 200, await inspectRedSkillIds(data?.identifiers));
+            return;
+          }
+          if (url.pathname === '/api/redskill/install') {
+            sendJson(res, 200, handleStartInstallRedSkill(data));
+            return;
+          }
+          if (url.pathname === '/api/redskill/manage') {
+            sendJson(res, 200, handleStartManageRedSkill(data));
             return;
           }
           sendJson(res, 404, { error: 'Not found' });

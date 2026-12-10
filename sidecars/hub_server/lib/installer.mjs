@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { getRemoteHeadSha, parseGitHubUrl } from './github.mjs';
 import {
@@ -10,6 +11,17 @@ import {
   resolveGitExe
 } from './paths.mjs';
 import { moveToRecycleBin } from './recycle.mjs';
+import {
+  REDSKILL_HOMEPAGE,
+  auditZipEntries,
+  computeCompositeSha,
+  downloadRedSkillZip,
+  ensureSkillFrontmatter,
+  fetchRedSkillManifest,
+  parseRedSkillIdList,
+  readZipEntries,
+  validateRedSkillId
+} from './redskill.mjs';
 import { loadRegistry, saveRegistry, upsertRegistryItem } from './registry.mjs';
 import { parseFrontmatter, scanInventory } from './scanner.mjs';
 
@@ -377,6 +389,20 @@ export async function syncDirectoryInPlace(srcDir, dstDir, onLog = () => {}) {
   return { synced: true, removedCount };
 }
 
+async function installPluginWithFallback(srcPkgDir, liveDir, onLog = () => {}) {
+  try {
+    await runAgyInstallWithRetry(srcPkgDir, onLog);
+  } catch (err) {
+    const msg = `${err?.message || ''}\n${err?.stderr || ''}\n${err?.stdout || ''}`;
+    if (!/Access is denied/i.test(msg)) {
+      throw err;
+    }
+    onLog('检测到 Windows 目录重命名占用，切换为安全同步落盘并执行校验...');
+    await syncDirectoryInPlace(srcPkgDir, liveDir, onLog);
+    await runAgyValidate(liveDir, false);
+  }
+}
+
 async function replaceLiveDirectorySafely({ srcPkgDir, liveDir, dataDir, label, isPlugin, onLog }) {
   if (fs.existsSync(liveDir)) {
     const backupDir = backupExistingDir(liveDir, dataDir, label);
@@ -391,7 +417,7 @@ async function replaceLiveDirectorySafely({ srcPkgDir, liveDir, dataDir, label, 
 
     if (recycledWhole) {
       if (isPlugin) {
-        await runAgyInstallWithRetry(srcPkgDir, onLog);
+        await installPluginWithFallback(srcPkgDir, liveDir, onLog);
       } else {
         fs.cpSync(srcPkgDir, liveDir, { recursive: true });
       }
@@ -405,7 +431,7 @@ async function replaceLiveDirectorySafely({ srcPkgDir, liveDir, dataDir, label, 
   }
 
   if (isPlugin) {
-    await runAgyInstallWithRetry(srcPkgDir, onLog);
+    await installPluginWithFallback(srcPkgDir, liveDir, onLog);
   } else {
     fs.cpSync(srcPkgDir, liveDir, { recursive: true });
   }
@@ -454,6 +480,9 @@ export async function updateItem(dataDir, itemKey, onLog = () => {}) {
   }
   if (item.category === 'self' || item.category === 'official' || item.updateMode === 'release-only') {
     throw new Error(`该扩展 (${item.displayName}) 属于 ${item.category}，不支持原地覆盖更新`);
+  }
+  if (item.sourceType === 'redskill') {
+    return updateRedSkillItem(dataDir, item, onLog);
   }
   if (!item.repoUrl) {
     throw new Error(`该扩展 (${item.displayName}) 尚未绑定 GitHub 上游地址`);
@@ -742,4 +771,611 @@ export async function installFromGitHub(dataDir, payload, onLog = () => {}) {
 
   onLog(`完成安装 ${installedKeys.length} 个独立 Skill`);
   return { installed: true, keys: installedKeys, mode: 'skills', sha: shortSha };
+}
+
+function writeRedSkillEntriesToDir(entries, destDir, identifier, fallbackDesc = '') {
+  fs.mkdirSync(destDir, { recursive: true });
+  const resolvedBase = path.resolve(destDir);
+  let hasSkillMd = false;
+
+  for (const entry of entries) {
+    const relParts = entry.name.split('/').filter(Boolean);
+    if (relParts.length === 0) continue;
+    const outPath = path.resolve(destDir, ...relParts);
+    if (outPath !== resolvedBase && !outPath.startsWith(`${resolvedBase}${path.sep}`)) {
+      throw new Error(`非法的目标路径: ${entry.name}`);
+    }
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+
+    if (entry.name.toLowerCase() === 'skill.md') {
+      hasSkillMd = true;
+      const ensured = ensureSkillFrontmatter(entry.data.toString('utf8'), identifier, fallbackDesc);
+      fs.writeFileSync(path.join(destDir, 'SKILL.md'), ensured.text, 'utf8');
+    } else {
+      fs.writeFileSync(outPath, entry.data);
+    }
+  }
+
+  if (!hasSkillMd) {
+    throw new Error(`RedSkill 包 ${identifier} 缺少 SKILL.md`);
+  }
+}
+
+function formatRiskyAuditError(identifier, audit) {
+  const riskyFiles = [...audit.execs, ...audit.others].map((f) => f.name).slice(0, 8);
+  const hitsText = audit.dangerHits.map((h) => `${h.label}(${h.file}:${h.line})`).slice(0, 5);
+  const parts = [`RedSkill 包 ${identifier} 包含非纯文档文件: ${riskyFiles.join(', ')}`];
+  if (hitsText.length > 0) {
+    parts.push(`风险扫描命中: ${hitsText.join('; ')}`);
+  }
+  parts.push('请确认安全后勾选“允许包含脚本/非文档文件”再重试。');
+  return parts.join('；');
+}
+
+async function fetchAndAuditRedSkill(identifier, onLog = () => {}) {
+  const manifest = await fetchRedSkillManifest(identifier);
+  onLog(`正在下载并校验 ${identifier}${manifest.version ? ` v${manifest.version}` : ''} (sha256)...`);
+  const zipBuf = await downloadRedSkillZip(manifest);
+  const entries = readZipEntries(zipBuf);
+  const audit = auditZipEntries(entries);
+  const skillEntry = entries.find((e) => e.name.toLowerCase() === 'skill.md');
+  if (!skillEntry) {
+    throw new Error(`RedSkill 包 ${identifier} 中未找到 SKILL.md`);
+  }
+  const rawMd = skillEntry.data.toString('utf8');
+  const fm = parseFrontmatter(rawMd);
+  const ensured = ensureSkillFrontmatter(rawMd, identifier);
+  const ensuredFm = parseFrontmatter(ensured.text);
+
+  return {
+    identifier,
+    version: manifest.version || '1.0.0',
+    sha256: manifest.sha256,
+    entries,
+    audit,
+    hasFrontmatter: Boolean(fm.name && fm.description),
+    frontmatterSynthesized: ensured.synthesized,
+    name: ensuredFm.name || identifier,
+    description: ensuredFm.description || ''
+  };
+}
+
+export async function inspectRedSkillIds(rawIdentifiers) {
+  const identifiers = parseRedSkillIdList(rawIdentifiers);
+  const skills = [];
+  let hasRisky = false;
+
+  for (const id of identifiers) {
+    const manifest = await fetchRedSkillManifest(id);
+    const zipBuf = await downloadRedSkillZip(manifest);
+    const entries = readZipEntries(zipBuf);
+    const audit = auditZipEntries(entries);
+    if (!audit.safe) hasRisky = true;
+
+    const skillEntry = entries.find((e) => e.name.toLowerCase() === 'skill.md');
+    if (!skillEntry) {
+      throw new Error(`RedSkill 包 ${id} 中未找到 SKILL.md`);
+    }
+    const rawMd = skillEntry.data.toString('utf8');
+    const fm = parseFrontmatter(rawMd);
+    const ensured = ensureSkillFrontmatter(rawMd, id);
+    const ensuredFm = parseFrontmatter(ensured.text);
+
+    skills.push({
+      identifier: id,
+      name: ensuredFm.name || id,
+      version: manifest.version || '1.0.0',
+      sha256: manifest.sha256,
+      description: ensuredFm.description || '',
+      fileCount: audit.fileCount,
+      totalBytes: audit.totalBytes,
+      safe: audit.safe,
+      execs: audit.execs,
+      others: audit.others,
+      dangerHits: audit.dangerHits,
+      missingFrontmatter: !(fm.name && fm.description),
+      collision: checkSkillCollision(id)
+    });
+  }
+
+  const suggestedName = identifiers.length === 1 ? sanitizeSlug(identifiers[0]) : sanitizeSlug(`${identifiers[0]}-pack`);
+  return {
+    identifiers,
+    skills,
+    hasRisky,
+    suggestedName,
+    pluginCollision: fs.existsSync(path.join(PLUGINS_DIR, suggestedName))
+  };
+}
+
+export async function installFromRedSkill(dataDir, payload = {}, onLog = () => {}) {
+  const identifiers = parseRedSkillIdList(payload.identifiers);
+  const mode = payload.mode === 'skills' ? 'skills' : 'plugin';
+  const allowRisky = Boolean(payload.allowRisky);
+
+  onLog(`[1/4] 正在从 RedSkill 商店拉取并校验 ${identifiers.length} 个 Skill...`);
+  const fetched = [];
+  for (const id of identifiers) {
+    const bundle = await fetchAndAuditRedSkill(id, onLog);
+    if (!bundle.audit.safe && !allowRisky) {
+      throw new Error(formatRiskyAuditError(id, bundle.audit));
+    }
+    if (bundle.frontmatterSynthesized) {
+      onLog(`提示：${id} 上游缺少 YAML frontmatter，将在组装时自动补齐（不改正文）`);
+    }
+    fetched.push(bundle);
+  }
+
+  if (mode === 'skills') {
+    fs.mkdirSync(GLOBAL_SKILLS_DIR, { recursive: true });
+    const installedKeys = [];
+    for (const item of fetched) {
+      const slug = sanitizeSlug(item.identifier);
+      const destDir = path.join(GLOBAL_SKILLS_DIR, slug);
+      const stageDir = path.join(tmpdir(), `ext-hub-rs-skill-${slug}-${Date.now()}`);
+      try {
+        writeRedSkillEntriesToDir(item.entries, stageDir, item.identifier, item.description);
+        await replaceLiveDirectorySafely({
+          srcPkgDir: stageDir,
+          liveDir: destDir,
+          dataDir,
+          label: `skill-${slug}`,
+          isPlugin: false,
+          onLog
+        });
+      } finally {
+        if (fs.existsSync(stageDir)) {
+          await moveToRecycleBin(stageDir).catch(() => {});
+        }
+      }
+
+      const regKey = `skill:${slug}`;
+      const rsMap = {
+        [item.identifier]: {
+          installedVersion: item.version,
+          installedSha256: item.sha256,
+          latestVersion: item.version,
+          latestSha256: item.sha256,
+          status: 'up-to-date',
+          lastError: null
+        }
+      };
+      upsertRegistryItem(dataDir, regKey, {
+        kind: 'skill',
+        id: slug,
+        sourceType: 'redskill',
+        repoUrl: null,
+        adapter: 'redskill-skill',
+        updateMode: 'auto-update',
+        redskillSkills: rsMap,
+        installedVersion: item.version,
+        installedSha: item.sha256.slice(0, 7),
+        installedAt: new Date().toISOString(),
+        lastCheckedAt: new Date().toISOString(),
+        latestVersion: item.version,
+        latestSha: item.sha256.slice(0, 7),
+        latestSummary: 'RedSkill 商店已是最新',
+        latestUrl: REDSKILL_HOMEPAGE,
+        status: 'up-to-date',
+        lastError: null
+      });
+      installedKeys.push(regKey);
+      onLog(`已安装独立 Skill: ${slug} (v${item.version})`);
+    }
+    return { installed: true, keys: installedKeys, mode: 'skills' };
+  }
+
+  const pluginName = sanitizeSlug(payload.pluginName || identifiers[0]);
+  const stagingBase = path.join(tmpdir(), `ext-hub-redskill-${pluginName}-${Date.now()}`);
+  const pkgDir = path.join(stagingBase, pluginName);
+  fs.mkdirSync(path.join(pkgDir, 'skills'), { recursive: true });
+
+  try {
+    onLog(`[2/4] 正在组装原生 Antigravity 插件 ${pluginName}...`);
+    const manifest = {
+      $schema: 'https://antigravity.google/schemas/v1/plugin.json',
+      name: pluginName,
+      displayName: String(payload.displayName || pluginName).trim() || pluginName,
+      version: '1.0.0',
+      description:
+        String(payload.description || '').trim() ||
+        `RedSkill 合集插件，包含 ${identifiers.join('、')}`,
+      homepage: REDSKILL_HOMEPAGE
+    };
+    if (payload.author && String(payload.author).trim()) {
+      manifest.author = { name: String(payload.author).trim() };
+    }
+    if (Array.isArray(payload.suggestedPrompts) && payload.suggestedPrompts.length > 0) {
+      manifest.suggestedPrompts = payload.suggestedPrompts.map((p) => String(p).trim()).filter(Boolean).slice(0, 3);
+    }
+    writeJsonNoBom(path.join(pkgDir, 'plugin.json'), manifest);
+
+    const rsMap = {};
+    for (const item of fetched) {
+      const skillDir = path.join(pkgDir, 'skills', item.identifier);
+      writeRedSkillEntriesToDir(item.entries, skillDir, item.identifier, item.description);
+      rsMap[item.identifier] = {
+        installedVersion: item.version,
+        installedSha256: item.sha256,
+        latestVersion: item.version,
+        latestSha256: item.sha256,
+        status: 'up-to-date',
+        lastError: null
+      };
+    }
+
+    onLog('[3/4] 执行 agy plugin validate 校验插件包...');
+    await runAgyValidate(pkgDir, false);
+    onLog('校验通过（0 errors）');
+
+    const liveDir = path.join(PLUGINS_DIR, pluginName);
+    onLog('[4/4] 部署到 Antigravity 插件目录...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir,
+      dataDir,
+      label: `plugin-${pluginName}`,
+      isPlugin: true,
+      onLog
+    });
+
+    const compositeSha = computeCompositeSha(rsMap);
+    const versionLabel = `${fetched.length} skills`;
+    const regKey = `plugin:${pluginName}`;
+    upsertRegistryItem(dataDir, regKey, {
+      kind: 'plugin',
+      id: pluginName,
+      sourceType: 'redskill',
+      repoUrl: null,
+      adapter: 'redskill-pack',
+      updateMode: 'auto-update',
+      redskillSkills: rsMap,
+      installedVersion: versionLabel,
+      installedSha: compositeSha,
+      installedAt: new Date().toISOString(),
+      lastCheckedAt: new Date().toISOString(),
+      latestVersion: versionLabel,
+      latestSha: compositeSha,
+      latestSummary: `RedSkill 合集（${fetched.length} 个 Skill 均是最新）`,
+      latestUrl: REDSKILL_HOMEPAGE,
+      status: 'up-to-date',
+      lastError: null
+    });
+
+    onLog(`安装成功：${manifest.displayName} (${pluginName}, ${fetched.length} 个 Skill)`);
+    return { installed: true, key: regKey, mode: 'plugin', skillCount: fetched.length, sha: compositeSha };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
+  }
+}
+
+export async function updateRedSkillItem(dataDir, item, onLog = () => {}, opts = {}) {
+  const allowRisky = Boolean(opts.allowRisky);
+  const existingMap =
+    item.redskillSkills && typeof item.redskillSkills === 'object' ? item.redskillSkills : {};
+  let trackedIds = Object.keys(existingMap);
+  if (trackedIds.length === 0 && Array.isArray(item.skills) && item.skills.length > 0) {
+    trackedIds = item.skills.map((s) => s.dirName || s.name).filter(Boolean);
+  }
+  if (trackedIds.length === 0) {
+    throw new Error(`未找到 ${item.displayName} 的 RedSkill 追踪清单`);
+  }
+
+  onLog(`[1/4] 正在从 RedSkill 商店拉取 ${trackedIds.length} 个 Skill 最新版本...`);
+  const fetched = [];
+  for (const id of trackedIds) {
+    const bundle = await fetchAndAuditRedSkill(id, onLog);
+    if (!bundle.audit.safe && !allowRisky) {
+      throw new Error(formatRiskyAuditError(id, bundle.audit));
+    }
+    fetched.push(bundle);
+  }
+
+  if (item.kind === 'skill') {
+    const single = fetched[0];
+    const targetDir = item.path || path.join(GLOBAL_SKILLS_DIR, item.id);
+    const stageDir = path.join(tmpdir(), `ext-hub-rs-upd-skill-${item.id}-${Date.now()}`);
+    try {
+      onLog('[2/4] 写入暂存目录并校验 SKILL.md...');
+      writeRedSkillEntriesToDir(single.entries, stageDir, single.identifier, single.description);
+      onLog('[3/4] 备份旧版并安全更新 Skill 目录...');
+      await replaceLiveDirectorySafely({
+        srcPkgDir: stageDir,
+        liveDir: targetDir,
+        dataDir,
+        label: `skill-${item.id}`,
+        isPlugin: false,
+        onLog
+      });
+    } finally {
+      if (fs.existsSync(stageDir)) {
+        await moveToRecycleBin(stageDir).catch(() => {});
+      }
+    }
+
+    onLog('[4/4] 记录更新状态...');
+    const rsMap = {
+      [single.identifier]: {
+        installedVersion: single.version,
+        installedSha256: single.sha256,
+        latestVersion: single.version,
+        latestSha256: single.sha256,
+        status: 'up-to-date',
+        lastError: null
+      }
+    };
+    upsertRegistryItem(dataDir, item.key, {
+      kind: 'skill',
+      id: item.id,
+      sourceType: 'redskill',
+      repoUrl: null,
+      adapter: 'redskill-skill',
+      updateMode: 'auto-update',
+      redskillSkills: rsMap,
+      installedVersion: single.version,
+      installedSha: single.sha256.slice(0, 7),
+      installedAt: new Date().toISOString(),
+      lastCheckedAt: new Date().toISOString(),
+      latestVersion: single.version,
+      latestSha: single.sha256.slice(0, 7),
+      latestSummary: 'RedSkill 商店已是最新',
+      latestUrl: REDSKILL_HOMEPAGE,
+      status: 'up-to-date',
+      lastError: null
+    });
+    onLog(`更新完成：${item.id} -> v${single.version}`);
+    return { updated: true, key: item.key, version: single.version, sha: single.sha256.slice(0, 7) };
+  }
+
+  // redskill-pack plugin update
+  const liveDir = path.join(PLUGINS_DIR, item.id);
+  const stagingBase = path.join(tmpdir(), `ext-hub-rs-upd-${item.id}-${Date.now()}`);
+  const pkgDir = path.join(stagingBase, item.id);
+  fs.mkdirSync(path.join(pkgDir, 'skills'), { recursive: true });
+
+  try {
+    onLog('[2/4] 保留插件配置并组装新版 Skill...');
+    const liveManifest = readJsonSafe(path.join(liveDir, 'plugin.json')) || {};
+    const nextManifest = {
+      $schema: liveManifest.$schema || 'https://antigravity.google/schemas/v1/plugin.json',
+      name: item.id,
+      displayName: liveManifest.displayName || item.displayName || item.id,
+      version: liveManifest.version || '1.0.0',
+      description:
+        liveManifest.description || item.description || `RedSkill 合集插件（${fetched.length} 个 Skill）`,
+      ...(liveManifest.author ? { author: liveManifest.author } : {}),
+      homepage: liveManifest.homepage || REDSKILL_HOMEPAGE,
+      ...(liveManifest.logo ? { logo: liveManifest.logo } : {}),
+      ...(Array.isArray(liveManifest.suggestedPrompts)
+        ? { suggestedPrompts: liveManifest.suggestedPrompts }
+        : {})
+    };
+    writeJsonNoBom(path.join(pkgDir, 'plugin.json'), nextManifest);
+
+    const liveAssets = path.join(liveDir, 'assets');
+    if (fs.existsSync(liveAssets)) {
+      fs.cpSync(liveAssets, path.join(pkgDir, 'assets'), { recursive: true });
+    }
+
+    const rsMap = {};
+    for (const bundle of fetched) {
+      writeRedSkillEntriesToDir(
+        bundle.entries,
+        path.join(pkgDir, 'skills', bundle.identifier),
+        bundle.identifier,
+        bundle.description
+      );
+      rsMap[bundle.identifier] = {
+        installedVersion: bundle.version,
+        installedSha256: bundle.sha256,
+        latestVersion: bundle.version,
+        latestSha256: bundle.sha256,
+        status: 'up-to-date',
+        lastError: null
+      };
+    }
+
+    onLog('[3/4] 执行 agy plugin validate 校验...');
+    await runAgyValidate(pkgDir, false);
+    onLog('校验通过（0 errors）');
+
+    onLog('[4/4] 备份旧版并安全更新插件目录...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir,
+      dataDir,
+      label: `plugin-${item.id}`,
+      isPlugin: true,
+      onLog
+    });
+
+    const compositeSha = computeCompositeSha(rsMap);
+    const versionLabel = `${fetched.length} skills`;
+    upsertRegistryItem(dataDir, item.key, {
+      kind: 'plugin',
+      id: item.id,
+      sourceType: 'redskill',
+      repoUrl: null,
+      adapter: 'redskill-pack',
+      updateMode: 'auto-update',
+      redskillSkills: rsMap,
+      installedVersion: versionLabel,
+      installedSha: compositeSha,
+      installedAt: new Date().toISOString(),
+      lastCheckedAt: new Date().toISOString(),
+      latestVersion: versionLabel,
+      latestSha: compositeSha,
+      latestSummary: `RedSkill 合集（${fetched.length} 个 Skill 均是最新）`,
+      latestUrl: REDSKILL_HOMEPAGE,
+      status: 'up-to-date',
+      lastError: null
+    });
+
+    onLog(`更新完成：${item.displayName} (${fetched.length} 个 Skill, @${compositeSha})`);
+    return { updated: true, key: item.key, version: versionLabel, sha: compositeSha };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
+  }
+}
+
+export async function manageRedSkillPack(dataDir, payload = {}, onLog = () => {}) {
+  const key = String(payload.key || '').trim();
+  if (!key) {
+    throw new Error('缺少参数 key');
+  }
+  const inventory = scanInventory(dataDir);
+  const item = inventory.items.find((i) => i.key === key);
+  if (!item || item.kind !== 'plugin' || item.sourceType !== 'redskill') {
+    throw new Error(`未找到可管理的 RedSkill 插件: ${key}`);
+  }
+
+  const allowRisky = Boolean(payload.allowRisky);
+  const existingMap =
+    item.redskillSkills && typeof item.redskillSkills === 'object' ? { ...item.redskillSkills } : {};
+  const removeSet = new Set(
+    (Array.isArray(payload.removeIds) ? payload.removeIds : []).map((id) => validateRedSkillId(id))
+  );
+  const addIds = payload.addIds && String(payload.addIds).trim() ? parseRedSkillIdList(payload.addIds) : [];
+
+  const keptIds = Object.keys(existingMap).filter((id) => !removeSet.has(id));
+  const finalIds = [...keptIds];
+  for (const id of addIds) {
+    if (!finalIds.includes(id)) finalIds.push(id);
+  }
+  if (finalIds.length === 0) {
+    throw new Error('插件中至少需要保留 1 个 Skill');
+  }
+
+  const newBundles = [];
+  if (addIds.length > 0) {
+    onLog(`[1/4] 正在拉取并校验新增的 ${addIds.length} 个 Skill...`);
+    for (const id of addIds) {
+      const bundle = await fetchAndAuditRedSkill(id, onLog);
+      if (!bundle.audit.safe && !allowRisky) {
+        throw new Error(formatRiskyAuditError(id, bundle.audit));
+      }
+      newBundles.push(bundle);
+    }
+  } else {
+    onLog('[1/4] 准备调整插件内 Skill 列表...');
+  }
+
+  const liveDir = path.join(PLUGINS_DIR, item.id);
+  const stagingBase = path.join(tmpdir(), `ext-hub-rs-manage-${item.id}-${Date.now()}`);
+  const pkgDir = path.join(stagingBase, item.id);
+  fs.mkdirSync(path.join(pkgDir, 'skills'), { recursive: true });
+
+  try {
+    onLog('[2/4] 组装更新后的插件目录...');
+    const liveManifest = readJsonSafe(path.join(liveDir, 'plugin.json')) || {};
+    const nextManifest = {
+      $schema: liveManifest.$schema || 'https://antigravity.google/schemas/v1/plugin.json',
+      name: item.id,
+      displayName: liveManifest.displayName || item.displayName || item.id,
+      version: liveManifest.version || '1.0.0',
+      description: liveManifest.description || item.description || `RedSkill 合集插件`,
+      ...(liveManifest.author ? { author: liveManifest.author } : {}),
+      homepage: liveManifest.homepage || REDSKILL_HOMEPAGE,
+      ...(liveManifest.logo ? { logo: liveManifest.logo } : {}),
+      ...(Array.isArray(liveManifest.suggestedPrompts)
+        ? { suggestedPrompts: liveManifest.suggestedPrompts }
+        : {})
+    };
+    writeJsonNoBom(path.join(pkgDir, 'plugin.json'), nextManifest);
+
+    const liveAssets = path.join(liveDir, 'assets');
+    if (fs.existsSync(liveAssets)) {
+      fs.cpSync(liveAssets, path.join(pkgDir, 'assets'), { recursive: true });
+    }
+
+    const rsMap = {};
+    const newBundleMap = new Map(newBundles.map((b) => [b.identifier, b]));
+
+    for (const id of finalIds) {
+      const targetSkillDir = path.join(pkgDir, 'skills', id);
+      const added = newBundleMap.get(id);
+      if (added) {
+        writeRedSkillEntriesToDir(added.entries, targetSkillDir, added.identifier, added.description);
+        rsMap[id] = {
+          installedVersion: added.version,
+          installedSha256: added.sha256,
+          latestVersion: added.version,
+          latestSha256: added.sha256,
+          status: 'up-to-date',
+          lastError: null
+        };
+      } else {
+        const liveSkillDir = path.join(liveDir, 'skills', id);
+        if (fs.existsSync(liveSkillDir)) {
+          fs.cpSync(liveSkillDir, targetSkillDir, { recursive: true });
+        } else {
+          const refetched = await fetchAndAuditRedSkill(id, onLog);
+          writeRedSkillEntriesToDir(refetched.entries, targetSkillDir, refetched.identifier, refetched.description);
+          rsMap[id] = {
+            installedVersion: refetched.version,
+            installedSha256: refetched.sha256,
+            latestVersion: refetched.version,
+            latestSha256: refetched.sha256,
+            status: 'up-to-date',
+            lastError: null
+          };
+          continue;
+        }
+        rsMap[id] = existingMap[id] || {
+          installedVersion: null,
+          installedSha256: null,
+          latestVersion: null,
+          latestSha256: null,
+          status: 'unknown',
+          lastError: null
+        };
+      }
+    }
+
+    onLog('[3/4] 执行 agy plugin validate 校验...');
+    await runAgyValidate(pkgDir, false);
+    onLog('校验通过（0 errors）');
+
+    onLog('[4/4] 备份旧版并安全替换插件目录...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir,
+      dataDir,
+      label: `plugin-${item.id}`,
+      isPlugin: true,
+      onLog
+    });
+
+    const compositeSha = computeCompositeSha(rsMap);
+    const versionLabel = `${finalIds.length} skills`;
+    upsertRegistryItem(dataDir, key, {
+      kind: 'plugin',
+      id: item.id,
+      sourceType: 'redskill',
+      repoUrl: null,
+      adapter: 'redskill-pack',
+      updateMode: 'auto-update',
+      redskillSkills: rsMap,
+      installedVersion: versionLabel,
+      installedSha: compositeSha,
+      installedAt: new Date().toISOString(),
+      latestVersion: versionLabel,
+      latestSha: compositeSha,
+      latestSummary: `RedSkill 合集（共 ${finalIds.length} 个 Skill）`,
+      latestUrl: REDSKILL_HOMEPAGE,
+      status: 'up-to-date',
+      lastError: null
+    });
+
+    onLog(`插件更新完成：现有 ${finalIds.length} 个 Skill`);
+    return { updated: true, key, skillCount: finalIds.length, sha: compositeSha };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
+  }
 }

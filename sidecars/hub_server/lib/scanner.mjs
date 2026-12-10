@@ -260,9 +260,35 @@ export function scanInventory(dataDir) {
   for (const item of [...diskPlugins, ...diskSkills]) {
     const reg = registry.items[item.key] || {};
     const repoUrl = reg.repoUrl !== undefined ? reg.repoUrl : item.repoUrl;
-    const updateMode = reg.updateMode || (item.category === 'official' ? 'managed-official' : item.category === 'self' ? 'self' : repoUrl ? item.defaultUpdateMode : 'untracked');
+    const redskillSkills =
+      reg.redskillSkills && typeof reg.redskillSkills === 'object' ? reg.redskillSkills : null;
+    const sourceType = reg.sourceType || (repoUrl ? 'github' : redskillSkills ? 'redskill' : null);
+    const hasUpstream = Boolean(
+      repoUrl || (sourceType === 'redskill' && redskillSkills && Object.keys(redskillSkills).length > 0)
+    );
+    const updateMode =
+      reg.updateMode ||
+      (item.category === 'official'
+        ? 'managed-official'
+        : item.category === 'self'
+          ? 'self'
+          : hasUpstream
+            ? sourceType === 'redskill'
+              ? 'auto-update'
+              : item.defaultUpdateMode
+            : 'untracked');
     const adapter = reg.adapter || item.defaultAdapter;
     const installedVersion = item.version || reg.installedVersion || null;
+    const annotatedSkills = (item.skills || []).map((s) => {
+      const rs = redskillSkills?.[s.dirName] || redskillSkills?.[s.name] || null;
+      if (!rs) return s;
+      return {
+        ...s,
+        installedVersion: rs.installedVersion || null,
+        latestVersion: rs.latestVersion || null,
+        updateStatus: rs.status || null
+      };
+    });
 
     merged.push({
       key: item.key,
@@ -278,9 +304,11 @@ export function scanInventory(dataDir) {
       hasSidecars: Boolean(item.hasSidecars),
       hasThemes: Boolean(item.hasThemes),
       installedFrom: item.installedFrom || null,
+      sourceType,
       repoUrl: repoUrl || null,
       branch: reg.branch || 'main',
       subpath: reg.subpath !== undefined ? reg.subpath : item.subpath || '',
+      redskillSkills,
       adapter,
       updateMode,
       installedVersion,
@@ -292,9 +320,9 @@ export function scanInventory(dataDir) {
       latestDate: reg.latestDate || null,
       latestSummary: reg.latestSummary || null,
       latestUrl: reg.latestUrl || repoUrl || null,
-      status: reg.status || (repoUrl ? 'unknown' : 'untracked'),
+      status: reg.status || (hasUpstream ? 'unknown' : 'untracked'),
       lastError: reg.lastError || null,
-      skills: item.skills,
+      skills: annotatedSkills,
       skillCount: item.skillCount
     });
   }
@@ -313,7 +341,13 @@ export function scanInventory(dataDir) {
   });
 
   const externalItems = merged.filter((x) => x.category === 'external-plugin' || x.category === 'standalone-skill');
-  const trackableItems = merged.filter((x) => Boolean(x.repoUrl) && x.category !== 'official' && x.category !== 'self');
+  const trackableItems = merged.filter(
+    (x) =>
+      (Boolean(x.repoUrl) ||
+        (x.sourceType === 'redskill' && x.redskillSkills && Object.keys(x.redskillSkills).length > 0)) &&
+      x.category !== 'official' &&
+      x.category !== 'self'
+  );
   const updatesAvailable = trackableItems.filter((x) => x.status === 'update-available').length;
   const checkErrors = trackableItems.filter((x) => x.status === 'error').length;
 

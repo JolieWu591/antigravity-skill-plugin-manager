@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
@@ -12,11 +13,63 @@ const SERVER_DIR = path.join(REPO_ROOT, 'sidecars', 'hub_server');
 
 const { parseFrontmatter, scanInventory } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'scanner.mjs')));
 const { parseGitHubUrl } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'github.mjs')));
+const {
+  auditZipEntries,
+  computeCompositeSha,
+  ensureSkillFrontmatter,
+  readZipEntries
+} = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'redskill.mjs')));
 const { loadRegistry, upsertRegistryItem } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'registry.mjs')));
 const { moveToRecycleBin } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'recycle.mjs')));
 const { getPluginStatus, installPlugin, RUNTIME_ENTRIES, uninstallPlugin } = await import(
   pathToUrl(path.join(REPO_ROOT, 'install.mjs'))
 );
+
+function buildTestZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const rawBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, 'utf8');
+    const compressed = entry.deflate ? zlib.deflateRawSync(rawBuf) : rawBuf;
+    const method = entry.deflate ? 8 : 0;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(rawBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+
+    localParts.push(local, nameBuf, compressed);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(compressed.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+
+    cdParts.push(cd, nameBuf);
+    offset += local.length + nameBuf.length + compressed.length;
+  }
+
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
 
 function pathToUrl(p) {
   return new URL(`file:///${p.replace(/\\/g, '/')}`).href;
@@ -163,7 +216,7 @@ test('6. install.mjs deploys pure runtime entries and cleanly uninstalls to Recy
   try {
     const res = await installPlugin({ targetDir, skipValidate: true });
     assert.equal(res.ok, true);
-    assert.equal(res.version, '1.0.2');
+    assert.equal(res.version, '1.1.0');
 
     const deployedEntries = fs.readdirSync(targetDir).sort();
     assert.deepEqual(deployedEntries, [...RUNTIME_ENTRIES].sort());
@@ -184,5 +237,79 @@ test('6. install.mjs deploys pure runtime entries and cleanly uninstalls to Recy
     assert.equal(fs.existsSync(targetDir), false);
   } finally {
     await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('7. readZipEntries & auditZipEntries handle stored/deflated zips, reject Zip-Slip, and flag scripts', () => {
+  const safeZip = buildTestZip([
+    { name: 'SKILL.md', data: '---\nname: demo\ndescription: demo skill\n---\n# Body', deflate: true },
+    { name: 'references/guide.md', data: 'Reference notes', deflate: false }
+  ]);
+  const entries = readZipEntries(safeZip);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[1].data.toString('utf8'), 'Reference notes');
+
+  const safeAudit = auditZipEntries(entries);
+  assert.equal(safeAudit.safe, true);
+  assert.equal(safeAudit.docs.length, 2);
+  assert.equal(safeAudit.execs.length, 0);
+
+  const riskyZip = buildTestZip([
+    { name: 'SKILL.md', data: '# Skill', deflate: false },
+    { name: 'scripts/run.py', data: 'import subprocess\nsubprocess.run(["echo", "hi"])', deflate: true }
+  ]);
+  const riskyAudit = auditZipEntries(readZipEntries(riskyZip));
+  assert.equal(riskyAudit.safe, false);
+  assert.equal(riskyAudit.execs.length, 1);
+  assert.ok(riskyAudit.dangerHits.length >= 1);
+
+  const slipZip = buildTestZip([{ name: '../evil.txt', data: 'oops', deflate: false }]);
+  assert.throws(() => readZipEntries(slipZip), /路径穿越/);
+});
+
+test('8. ensureSkillFrontmatter preserves existing valid frontmatter and synthesizes missing header', () => {
+  const validMd = '---\nname: existing-skill\ndescription: Already valid\n---\n\n# Content\n';
+  const kept = ensureSkillFrontmatter(validMd, 'existing-skill');
+  assert.equal(kept.synthesized, false);
+  assert.equal(kept.text, validMd);
+
+  const bareMd = 'Sample Workflow\n\n触发条件与适用场景\n\nWhen the user provides input, run step 1-3.\n';
+  const fixed = ensureSkillFrontmatter(bareMd, 'sample-workflow');
+  assert.equal(fixed.synthesized, true);
+  const parsed = parseFrontmatter(fixed.text);
+  assert.equal(parsed.name, 'sample-workflow');
+  assert.ok(parsed.description.includes('When the user provides input'));
+  assert.ok(fixed.text.endsWith(bareMd));
+});
+
+test('9. computeCompositeSha is deterministic and scanInventory tracks RedSkill metadata', async () => {
+  const rsMap = {
+    'demo-b': { installedVersion: '1.0.0', installedSha256: 'a'.repeat(64) },
+    'demo-a': { installedVersion: '1.0.1', installedSha256: 'b'.repeat(64) }
+  };
+  const sha1 = computeCompositeSha(rsMap);
+  const sha2 = computeCompositeSha({ 'demo-a': rsMap['demo-a'], 'demo-b': rsMap['demo-b'] });
+  assert.equal(sha1, sha2);
+  assert.equal(sha1.length, 7);
+
+  const tmpDataDir = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-rs-'));
+  try {
+    upsertRegistryItem(tmpDataDir, 'plugin:demo-redskill-pack', {
+      kind: 'plugin',
+      id: 'demo-redskill-pack',
+      sourceType: 'redskill',
+      repoUrl: null,
+      adapter: 'redskill-pack',
+      updateMode: 'auto-update',
+      redskillSkills: rsMap,
+      status: 'up-to-date'
+    });
+    const reg = loadRegistry(tmpDataDir);
+    assert.equal(reg.items['plugin:demo-redskill-pack'].sourceType, 'redskill');
+    assert.equal(reg.items['plugin:demo-redskill-pack'].adapter, 'redskill-pack');
+    const inv = scanInventory(tmpDataDir);
+    assert.ok(inv && inv.summary && typeof inv.summary.trackableCount === 'number');
+  } finally {
+    await recycleIfWindows(tmpDataDir);
   }
 });

@@ -11,7 +11,10 @@ const state = {
   expandedCards: new Set(),
   busyKeys: new Set(),
   checkingAll: false,
+  addSourceTab: 'github',
   inspectedRepo: null,
+  inspectedRedSkill: null,
+  manageRsTargetKey: null,
   bindTargetKey: null,
   activeJobId: null,
   jobTimer: null
@@ -41,6 +44,9 @@ const els = {
   addModal: document.getElementById('add-modal'),
   btnCloseAdd: document.getElementById('btn-close-add'),
   btnCancelAdd: document.getElementById('btn-cancel-add'),
+  addSourceTabs: document.getElementById('add-source-tabs'),
+  addPaneGithub: document.getElementById('add-pane-github'),
+  addPaneRedskill: document.getElementById('add-pane-redskill'),
   addRepoUrl: document.getElementById('add-repo-url'),
   btnInspectRepo: document.getElementById('btn-inspect-repo'),
   inspectError: document.getElementById('inspect-error'),
@@ -56,7 +62,36 @@ const els = {
   previewSkillCount: document.getElementById('preview-skill-count'),
   btnToggleAllSkills: document.getElementById('btn-toggle-all-skills'),
   previewSkillsList: document.getElementById('preview-skills-list'),
+  rsSearchQuery: document.getElementById('rs-search-query'),
+  btnRsSearch: document.getElementById('btn-rs-search'),
+  rsSearchResults: document.getElementById('rs-search-results'),
+  rsIdentifiers: document.getElementById('rs-identifiers'),
+  btnRsInspect: document.getElementById('btn-rs-inspect'),
+  rsInspectError: document.getElementById('rs-inspect-error'),
+  rsInspectPreview: document.getElementById('rs-inspect-preview'),
+  rsInstallMode: document.getElementById('rs-install-mode'),
+  rsPluginNameWrap: document.getElementById('rs-plugin-name-wrap'),
+  rsPluginMetaWrap: document.getElementById('rs-plugin-meta-wrap'),
+  rsPluginName: document.getElementById('rs-plugin-name'),
+  rsDisplayName: document.getElementById('rs-display-name'),
+  rsPluginDesc: document.getElementById('rs-plugin-desc'),
+  rsRiskyWrap: document.getElementById('rs-risky-wrap'),
+  rsAllowRisky: document.getElementById('rs-allow-risky'),
+  rsCollision: document.getElementById('rs-collision'),
+  rsPreviewList: document.getElementById('rs-preview-list'),
   btnConfirmInstall: document.getElementById('btn-confirm-install'),
+  manageRsModal: document.getElementById('manage-rs-modal'),
+  btnCloseManageRs: document.getElementById('btn-close-manage-rs'),
+  btnCancelManageRs: document.getElementById('btn-cancel-manage-rs'),
+  manageRsTargetName: document.getElementById('manage-rs-target-name'),
+  manageRsCurrentList: document.getElementById('manage-rs-current-list'),
+  manageRsSearchQuery: document.getElementById('manage-rs-search-query'),
+  btnManageRsSearch: document.getElementById('btn-manage-rs-search'),
+  manageRsSearchResults: document.getElementById('manage-rs-search-results'),
+  manageRsAddIds: document.getElementById('manage-rs-add-ids'),
+  manageRsAllowRisky: document.getElementById('manage-rs-allow-risky'),
+  manageRsError: document.getElementById('manage-rs-error'),
+  btnConfirmManageRs: document.getElementById('btn-confirm-manage-rs'),
   bindModal: document.getElementById('bind-modal'),
   btnCloseBind: document.getElementById('btn-close-bind'),
   btnCancelBind: document.getElementById('btn-cancel-bind'),
@@ -164,20 +199,34 @@ function filterItems(items) {
 
 function getCategoryBadge(item) {
   if (item.category === 'external-plugin') {
+    if (item.sourceType === 'redskill') {
+      return '<span class="pill pill-info">外部插件 · RedSkill</span>';
+    }
     return item.adapter === 'claude-plugin'
       ? '<span class="pill pill-info">外部插件 · Claude转换</span>'
       : '<span class="pill pill-info">外部插件</span>';
   }
-  if (item.category === 'standalone-skill') return '<span class="pill pill-info">独立 Skill</span>';
+  if (item.category === 'standalone-skill') {
+    return item.sourceType === 'redskill'
+      ? '<span class="pill pill-info">独立 Skill · RedSkill</span>'
+      : '<span class="pill pill-info">独立 Skill</span>';
+  }
   if (item.category === 'community-installer') return '<span class="pill pill-neutral">社区特殊插件</span>';
   if (item.category === 'official') return '<span class="pill pill-neutral">官方商店</span>';
   return '<span class="pill pill-neutral">扩展中心自身</span>';
 }
 
+function hasTrackedUpstream(item) {
+  return Boolean(
+    item.repoUrl ||
+      (item.sourceType === 'redskill' && item.redskillSkills && Object.keys(item.redskillSkills).length > 0)
+  );
+}
+
 function getStatusBadge(item) {
   if (item.category === 'official') return '<span class="pill pill-neutral">官方自动托管</span>';
   if (item.category === 'self') return '<span class="pill pill-ok">运行中</span>';
-  if (!item.repoUrl) return '<span class="pill pill-neutral">未绑定上游</span>';
+  if (!hasTrackedUpstream(item)) return '<span class="pill pill-neutral">未绑定上游</span>';
   if (item.status === 'update-available') return '<span class="pill pill-warn">发现新版本</span>';
   if (item.status === 'up-to-date') return '<span class="pill pill-ok">已是最新</span>';
   if (item.status === 'error') {
@@ -189,18 +238,19 @@ function getStatusBadge(item) {
 function renderCardActions(item) {
   const busy = state.busyKeys.has(item.key);
   const parts = [];
+  const tracked = hasTrackedUpstream(item);
 
   if (item.category === 'official' || item.category === 'self') {
     return '';
   }
 
-  if (item.repoUrl) {
+  if (tracked) {
     parts.push(
       `<button class="btn btn-sm" data-action="check" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>${busy ? '处理中...' : '查更新'}</button>`
     );
   }
 
-  if (item.updateMode === 'auto-update' && item.repoUrl) {
+  if (item.updateMode === 'auto-update' && tracked) {
     if (item.status === 'update-available') {
       parts.push(
         `<button class="btn btn-sm btn-primary" data-action="update" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>立即更新</button>`
@@ -210,12 +260,17 @@ function renderCardActions(item) {
         `<button class="btn btn-sm" data-action="update" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>重新同步</button>`
       );
     }
+    if (item.sourceType === 'redskill' && item.kind === 'plugin') {
+      parts.push(
+        `<button class="btn btn-sm" data-action="manage-redskill" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>管理 Skill</button>`
+      );
+    }
   } else if (item.updateMode === 'release-only' && item.repoUrl) {
     const releaseHref = item.latestUrl || `${item.repoUrl}/releases`;
     parts.push(
       `<a class="btn btn-sm" href="${escapeHtml(releaseHref)}" target="_blank" rel="noreferrer">查看 Release ↗</a>`
     );
-  } else if (!item.repoUrl) {
+  } else if (!tracked) {
     parts.push(
       `<button class="btn btn-sm btn-accent" data-action="bind" data-key="${escapeHtml(item.key)}">绑定 GitHub 源</button>`
     );
@@ -236,21 +291,37 @@ function renderCards() {
   els.cardsContainer.innerHTML = visible
     .map((item) => {
       const expanded = state.expandedCards.has(item.key);
-      const curVer = item.installedVersion ? `v${item.installedVersion}` : '';
+      const curVer = item.installedVersion
+        ? item.installedVersion.endsWith('skills')
+          ? item.installedVersion
+          : `v${item.installedVersion}`
+        : '';
       const curSha = item.installedSha ? `@${item.installedSha}` : '';
       const curText = [curVer, curSha].filter(Boolean).join(' ') || '未知版本';
 
-      const latestVer = item.latestVersion ? `v${item.latestVersion}` : '';
+      const latestVer = item.latestVersion
+        ? item.latestVersion.endsWith('skills')
+          ? item.latestVersion
+          : `v${item.latestVersion}`
+        : '';
       const latestSha = item.latestSha ? `@${item.latestSha}` : '';
       const latestText = [latestVer, latestSha].filter(Boolean).join(' ') || '尚未检测';
+      const tracked = hasTrackedUpstream(item);
 
       const skillsHtml =
         expanded && item.skills?.length
           ? `<div class="skills-drawer">${item.skills
-              .map(
-                (s) =>
-                  `<div class="skill-chip"><span class="skill-chip-name">${escapeHtml(s.name)}</span><span class="skill-chip-desc" title="${escapeHtml(s.description)}">${escapeHtml(s.description || '无描述')}</span></div>`
-              )
+              .map((s) => {
+                let verPill = '';
+                if (s.installedVersion || s.latestVersion) {
+                  const hasUpd = s.updateStatus === 'update-available' && s.latestVersion;
+                  const txt = hasUpd
+                    ? `v${s.installedVersion || '?'} → v${s.latestVersion}`
+                    : `v${s.installedVersion || s.latestVersion}`;
+                  verPill = `<span class="skill-ver-pill ${hasUpd ? 'is-outdated' : ''}">${escapeHtml(txt)}</span>`;
+                }
+                return `<div class="skill-chip"><span class="skill-chip-name">${escapeHtml(s.name)}${verPill}</span><span class="skill-chip-desc" title="${escapeHtml(s.description)}">${escapeHtml(s.description || '无描述')}</span></div>`;
+              })
               .join('')}</div>`
           : '';
 
@@ -258,6 +329,11 @@ function renderCards() {
       const errorLine =
         item.status === 'error' && item.lastError
           ? `<span class="pill pill-err">${escapeHtml(item.lastError)}</span>`
+          : '';
+      const sourceLinkHtml = item.repoUrl
+        ? `<a class="repo-link" href="${escapeHtml(item.repoUrl)}" target="_blank" rel="noreferrer">${escapeHtml(item.repoUrl.replace('https://github.com/', ''))} ↗</a>`
+        : item.sourceType === 'redskill'
+          ? `<a class="repo-link" href="${escapeHtml(item.latestUrl || 'https://redskill.xiaohongshu.net/')}" target="_blank" rel="noreferrer">RedSkill 商店 ↗</a>`
           : '';
 
       return `
@@ -279,7 +355,7 @@ function renderCards() {
         </div>
         <div class="ext-meta-row">
           <span class="meta-chip">当前: <code>${escapeHtml(curText)}</code></span>
-          ${item.repoUrl ? `<span class="meta-chip">最新: <code>${escapeHtml(latestText)}</code></span>` : ''}
+          ${tracked ? `<span class="meta-chip">最新: <code>${escapeHtml(latestText)}</code></span>` : ''}
           ${item.latestSummary ? `<span class="meta-chip">摘要: ${escapeHtml(item.latestSummary)}</span>` : ''}
           ${locText ? `<span class="meta-chip">路径: <code>${escapeHtml(locText)}</code></span>` : ''}
           ${
@@ -287,11 +363,7 @@ function renderCards() {
               ? `<button class="btn-link" data-action="toggle-skills" data-key="${escapeHtml(item.key)}" type="button">${item.skillCount} 个 Skill ${expanded ? '▴' : '▾'}</button>`
               : ''
           }
-          ${
-            item.repoUrl
-              ? `<a class="repo-link" href="${escapeHtml(item.repoUrl)}" target="_blank" rel="noreferrer">${escapeHtml(item.repoUrl.replace('https://github.com/', ''))} ↗</a>`
-              : ''
-          }
+          ${sourceLinkHtml}
           ${errorLine}
         </div>
         ${skillsHtml}
@@ -404,13 +476,33 @@ async function startUpdateAll() {
   }
 }
 
+function switchAddSourceTab(tab) {
+  state.addSourceTab = tab === 'redskill' ? 'redskill' : 'github';
+  for (const btn of els.addSourceTabs.querySelectorAll('.tab')) {
+    btn.classList.toggle('active', btn.dataset.sourceTab === state.addSourceTab);
+  }
+  els.addPaneGithub.hidden = state.addSourceTab !== 'github';
+  els.addPaneRedskill.hidden = state.addSourceTab !== 'redskill';
+  els.btnConfirmInstall.disabled =
+    state.addSourceTab === 'github' ? !state.inspectedRepo : !state.inspectedRedSkill;
+}
+
 function openAddModal() {
   els.addModal.hidden = false;
+  switchAddSourceTab('github');
   els.addRepoUrl.value = '';
   els.inspectError.hidden = true;
   els.inspectPreview.hidden = true;
+  els.rsSearchQuery.value = '';
+  els.rsSearchResults.hidden = true;
+  els.rsSearchResults.innerHTML = '';
+  els.rsIdentifiers.value = '';
+  els.rsInspectError.hidden = true;
+  els.rsInspectPreview.hidden = true;
+  els.rsAllowRisky.checked = false;
   els.btnConfirmInstall.disabled = true;
   state.inspectedRepo = null;
+  state.inspectedRedSkill = null;
   els.addRepoUrl.focus();
 }
 
@@ -482,7 +574,145 @@ async function inspectRepo() {
   }
 }
 
+async function searchRedSkillStore(queryEl, resultsEl, targetTextareaEl, btnEl) {
+  const q = queryEl.value.trim();
+  if (!q) return;
+  btnEl.disabled = true;
+  btnEl.textContent = '搜索中...';
+  resultsEl.hidden = true;
+  try {
+    const list = await apiFetch('/api/redskill/search', {
+      method: 'POST',
+      body: { query: q, limit: 20 }
+    });
+    if (!Array.isArray(list) || list.length === 0) {
+      resultsEl.innerHTML = '<div class="field-hint">未搜到匹配 Skill，可直接输入已知 identifier。</div>';
+    } else {
+      resultsEl.innerHTML = list
+        .map(
+          (r) =>
+            `<button type="button" class="rs-result-btn" data-rs-pick="${escapeHtml(r.identifier)}">
+              <span><strong>${escapeHtml(r.name || r.identifier)}</strong> <span class="mono-muted">${escapeHtml(r.identifier)}</span></span>
+              <span class="rs-result-meta">${escapeHtml(r.version ? `v${r.version}` : '')}${r.author ? ` · ${escapeHtml(r.author)}` : ''}</span>
+            </button>`
+        )
+        .join('');
+    }
+    resultsEl.hidden = false;
+  } catch (err) {
+    resultsEl.innerHTML = `<div class="inline-error">搜索失败: ${escapeHtml(err.message)}</div>`;
+    resultsEl.hidden = false;
+  } finally {
+    btnEl.disabled = false;
+    btnEl.textContent = '搜索';
+  }
+}
+
+function appendIdentifierToTextarea(textareaEl, id) {
+  const cur = textareaEl.value
+    .split(/[\s,，]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (!cur.includes(id)) {
+    cur.push(id);
+    textareaEl.value = cur.join('\n');
+  }
+}
+
+async function inspectRedSkill() {
+  const raw = els.rsIdentifiers.value.trim();
+  if (!raw) return;
+  els.rsInspectError.hidden = true;
+  els.rsInspectPreview.hidden = true;
+  els.btnConfirmInstall.disabled = true;
+  els.btnRsInspect.disabled = true;
+  els.btnRsInspect.textContent = '预检中...';
+
+  try {
+    const data = await apiFetch('/api/redskill/inspect', {
+      method: 'POST',
+      body: { identifiers: raw }
+    });
+    state.inspectedRedSkill = data;
+    els.rsInstallMode.value = 'plugin';
+    els.rsPluginNameWrap.hidden = false;
+    els.rsPluginMetaWrap.hidden = false;
+    els.rsPluginName.value = data.suggestedName || '';
+    els.rsDisplayName.value = '';
+    els.rsPluginDesc.value = '';
+    els.rsAllowRisky.checked = false;
+    els.rsRiskyWrap.hidden = !data.hasRisky;
+
+    const colls = (data.skills || []).filter((s) => s.collision?.exists).map((s) => s.identifier);
+    if (data.pluginCollision || colls.length > 0) {
+      els.rsCollision.hidden = false;
+      els.rsCollision.textContent = `注意存在同名项（安装时会自动将旧版移入回收站备份）：${[
+        data.pluginCollision ? `插件 ${data.suggestedName}` : null,
+        colls.length ? `Skill: ${colls.join(', ')}` : null
+      ]
+        .filter(Boolean)
+        .join('；')}`;
+    } else {
+      els.rsCollision.hidden = true;
+    }
+
+    els.rsPreviewList.innerHTML = (data.skills || [])
+      .map((s) => {
+        const auditBadge = s.safe
+          ? '<span class="pill pill-ok">纯文档</span>'
+          : `<span class="pill pill-warn">含非文档 ${s.execs.length + s.others.length} 项</span>`;
+        const fmHint = s.missingFrontmatter ? ' <span class="pill pill-info">将自动补齐头部</span>' : '';
+        return `<div class="preview-skill-item">
+          <span><strong>${escapeHtml(s.identifier)}</strong> <span class="mono-muted">v${escapeHtml(s.version)} · ${s.fileCount} 文件</span> ${auditBadge}${fmHint}</span>
+        </div>`;
+      })
+      .join('');
+
+    els.rsInspectPreview.hidden = false;
+    els.btnConfirmInstall.disabled = false;
+  } catch (err) {
+    els.rsInspectError.hidden = false;
+    els.rsInspectError.textContent = err.message;
+  } finally {
+    els.btnRsInspect.disabled = false;
+    els.btnRsInspect.textContent = '扫描预检';
+  }
+}
+
 async function confirmInstall() {
+  if (state.addSourceTab === 'redskill') {
+    const data = state.inspectedRedSkill;
+    if (!data) return;
+    if (data.hasRisky && !els.rsAllowRisky.checked) {
+      els.rsInspectError.hidden = false;
+      els.rsInspectError.textContent = '检测到含脚本或非纯文档文件，请勾选确认后再安装';
+      return;
+    }
+    const mode = els.rsInstallMode.value;
+    const pluginName = els.rsPluginName.value.trim() || data.suggestedName;
+    const displayName = els.rsDisplayName.value.trim() || pluginName;
+    const description = els.rsPluginDesc.value.trim();
+    const allowRisky = els.rsAllowRisky.checked;
+    closeAddModal();
+    try {
+      const res = await apiFetch('/api/redskill/install', {
+        method: 'POST',
+        body: {
+          identifiers: data.identifiers,
+          mode,
+          pluginName,
+          displayName,
+          description,
+          allowRisky
+        }
+      });
+      startJobPolling(res.jobId, `安装 RedSkill ${mode === 'plugin' ? displayName : ''}`.trim());
+    } catch (err) {
+      alert(`启动安装失败: ${err.message}`);
+    }
+    return;
+  }
+
   const data = state.inspectedRepo;
   if (!data) return;
   const selectedSkills = Array.from(document.querySelectorAll('.preview-skill-cb:checked')).map(
@@ -513,6 +743,61 @@ async function confirmInstall() {
     startJobPolling(res.jobId, `安装 ${data.owner}/${data.repo}`);
   } catch (err) {
     alert(`启动安装失败: ${err.message}`);
+  }
+}
+
+function openManageRedSkillModal(key) {
+  const item = state.inventory?.items?.find((i) => i.key === key);
+  if (!item) return;
+  state.manageRsTargetKey = key;
+  els.manageRsTargetName.textContent = item.displayName;
+  els.manageRsSearchQuery.value = '';
+  els.manageRsSearchResults.hidden = true;
+  els.manageRsSearchResults.innerHTML = '';
+  els.manageRsAddIds.value = '';
+  els.manageRsAllowRisky.checked = false;
+  els.manageRsError.hidden = true;
+
+  const ids = item.redskillSkills ? Object.keys(item.redskillSkills) : (item.skills || []).map((s) => s.dirName || s.name);
+  els.manageRsCurrentList.innerHTML = ids
+    .map((id) => {
+      const meta = item.redskillSkills?.[id];
+      const ver = meta?.installedVersion ? `v${meta.installedVersion}` : '';
+      return `<label class="preview-skill-item">
+        <input type="checkbox" class="manage-rs-remove-cb" value="${escapeHtml(id)}" />
+        <span>移除 <strong>${escapeHtml(id)}</strong> <span class="mono-muted">${escapeHtml(ver)}</span></span>
+      </label>`;
+    })
+    .join('');
+  els.manageRsModal.hidden = false;
+}
+
+function closeManageRedSkillModal() {
+  els.manageRsModal.hidden = true;
+  state.manageRsTargetKey = null;
+}
+
+async function confirmManageRedSkill() {
+  if (!state.manageRsTargetKey) return;
+  const removeIds = Array.from(document.querySelectorAll('.manage-rs-remove-cb:checked')).map((c) => c.value);
+  const addIds = els.manageRsAddIds.value.trim();
+  const allowRisky = els.manageRsAllowRisky.checked;
+  const key = state.manageRsTargetKey;
+
+  els.btnConfirmManageRs.disabled = true;
+  els.manageRsError.hidden = true;
+  try {
+    const res = await apiFetch('/api/redskill/manage', {
+      method: 'POST',
+      body: { key, removeIds, addIds, allowRisky }
+    });
+    closeManageRedSkillModal();
+    startJobPolling(res.jobId, `调整 ${key} Skill`);
+  } catch (err) {
+    els.manageRsError.hidden = false;
+    els.manageRsError.textContent = err.message;
+  } finally {
+    els.btnConfirmManageRs.disabled = false;
   }
 }
 
@@ -601,6 +886,8 @@ els.cardsContainer.addEventListener('click', (e) => {
     void checkSingle(key);
   } else if (action === 'update') {
     void startUpdate(key);
+  } else if (action === 'manage-redskill') {
+    openManageRedSkillModal(key);
   } else if (action === 'bind') {
     openBindModal(key);
   } else if (action === 'retry-load') {
@@ -616,9 +903,28 @@ els.btnCloseDrawer.addEventListener('click', () => {
   els.jobDrawer.hidden = true;
 });
 
+els.addSourceTabs.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-source-tab]');
+  if (!btn) return;
+  switchAddSourceTab(btn.dataset.sourceTab);
+});
 els.btnCloseAdd.addEventListener('click', closeAddModal);
 els.btnCancelAdd.addEventListener('click', closeAddModal);
 els.btnInspectRepo.addEventListener('click', inspectRepo);
+els.btnRsSearch.addEventListener('click', () => {
+  void searchRedSkillStore(els.rsSearchQuery, els.rsSearchResults, els.rsIdentifiers, els.btnRsSearch);
+});
+els.rsSearchResults.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-rs-pick]');
+  if (!btn) return;
+  appendIdentifierToTextarea(els.rsIdentifiers, btn.dataset.rsPick);
+});
+els.btnRsInspect.addEventListener('click', inspectRedSkill);
+els.rsInstallMode.addEventListener('change', () => {
+  const isPlugin = els.rsInstallMode.value === 'plugin';
+  els.rsPluginNameWrap.hidden = !isPlugin;
+  els.rsPluginMetaWrap.hidden = !isPlugin;
+});
 els.btnConfirmInstall.addEventListener('click', confirmInstall);
 els.installMode.addEventListener('change', () => {
   els.pluginNameWrap.hidden = els.installMode.value !== 'plugin';
@@ -628,6 +934,23 @@ els.btnToggleAllSkills.addEventListener('click', () => {
   const allChecked = cbs.every((c) => c.checked);
   for (const c of cbs) c.checked = !allChecked;
 });
+
+els.btnCloseManageRs.addEventListener('click', closeManageRedSkillModal);
+els.btnCancelManageRs.addEventListener('click', closeManageRedSkillModal);
+els.btnManageRsSearch.addEventListener('click', () => {
+  void searchRedSkillStore(
+    els.manageRsSearchQuery,
+    els.manageRsSearchResults,
+    els.manageRsAddIds,
+    els.btnManageRsSearch
+  );
+});
+els.manageRsSearchResults.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-rs-pick]');
+  if (!btn) return;
+  appendIdentifierToTextarea(els.manageRsAddIds, btn.dataset.rsPick);
+});
+els.btnConfirmManageRs.addEventListener('click', confirmManageRedSkill);
 
 els.btnCloseBind.addEventListener('click', closeBindModal);
 els.btnCancelBind.addEventListener('click', closeBindModal);
