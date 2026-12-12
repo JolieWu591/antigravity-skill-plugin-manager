@@ -7,7 +7,7 @@ import { syncDirectoryInPlace } from './sidecars/hub_server/lib/installer.mjs';
 import { execFileAsync, resolveAgyExe } from './sidecars/hub_server/lib/paths.mjs';
 import { moveToRecycleBin } from './sidecars/hub_server/lib/recycle.mjs';
 
-export const PACKAGE_VERSION = '1.3.0';
+export const PACKAGE_VERSION = '1.4.0';
 export const PLUGIN_DIR_NAME = 'extension-hub';
 export const RUNTIME_ENTRIES = ['plugin.json', 'README.md', 'LICENSE', 'assets', 'sidecars'];
 

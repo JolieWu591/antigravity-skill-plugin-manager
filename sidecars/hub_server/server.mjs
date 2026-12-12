@@ -14,6 +14,13 @@ import {
   updateItem
 } from './lib/installer.mjs';
 import {
+  applyPreset,
+  deleteCustomPreset,
+  listPresets,
+  saveCustomPreset,
+  togglePluginState
+} from './lib/lifecycle.mjs';
+import {
   checkModelScopeUpdate,
   checkMultiSourcePluginUpdate,
   computeMultiSourceSha,
@@ -28,7 +35,15 @@ import { parseFrontmatter, scanInventory } from './lib/scanner.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(__dirname, 'ui');
 const ASSETS_LOGO = path.resolve(__dirname, '../../assets/logo.svg');
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
+
+function getInventoryWithPresets() {
+  const inv = scanInventory(dataDir);
+  return {
+    ...inv,
+    presets: listPresets(dataDir, inv)
+  };
+}
 
 function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -188,7 +203,7 @@ async function handleCheck(data = {}) {
     reg.lastCheckAllAt = new Date().toISOString();
   }
   saveRegistry(dataDir, reg);
-  return scanInventory(dataDir);
+  return getInventoryWithPresets();
 }
 
 function readLocalSkillFrontmatter(skillDirPath) {
@@ -290,7 +305,7 @@ async function handleBindSource(data = {}) {
       };
     }
     saveRegistry(dataDir, reg);
-    return scanInventory(dataDir);
+    return getInventoryWithPresets();
   }
 
   const rawUrl = String(data.repoUrl || '').trim();
@@ -495,11 +510,15 @@ if (!isStandalone && hasSidecarSdkEnv) {
   }
 
   sidecarApp.api('/api/health', () => ({ ok: true, version: VERSION, dataDir }), 'GET');
-  sidecarApp.api('/api/inventory', () => scanInventory(dataDir), 'GET');
+  sidecarApp.api('/api/inventory', () => getInventoryWithPresets(), 'GET');
   sidecarApp.api('/api/job', (data) => handleGetJob(data), 'GET');
   sidecarApp.api('/api/check', (data) => handleCheck(data), 'POST');
   sidecarApp.api('/api/update', (data) => handleStartUpdate(data), 'POST');
   sidecarApp.api('/api/update-all', () => handleStartUpdateAll(), 'POST');
+  sidecarApp.api('/api/plugin/toggle', (data) => togglePluginState(dataDir, data?.id, data?.enabled), 'POST');
+  sidecarApp.api('/api/presets/apply', (data) => applyPreset(dataDir, data?.presetId), 'POST');
+  sidecarApp.api('/api/presets/save', (data) => saveCustomPreset(dataDir, data), 'POST');
+  sidecarApp.api('/api/presets/delete', (data) => deleteCustomPreset(dataDir, data?.presetId), 'POST');
   sidecarApp.api('/api/inspect-repo', (data) => inspectGitHubRepo(data?.url, dataDir), 'POST');
   sidecarApp.api('/api/install-repo', (data) => handleStartInstallRepo(data), 'POST');
   sidecarApp.api('/api/bind-source', (data) => handleBindSource(data), 'POST');
@@ -514,9 +533,17 @@ if (!isStandalone && hasSidecarSdkEnv) {
 
   const watchedPaths = [
     path.join(__dirname, 'server.mjs'),
-    ...['paths.mjs', 'registry.mjs', 'scanner.mjs', 'github.mjs', 'modelscope.mjs', 'redskill.mjs', 'recycle.mjs', 'installer.mjs'].map((f) =>
-      path.join(__dirname, 'lib', f)
-    )
+    ...[
+      'paths.mjs',
+      'registry.mjs',
+      'scanner.mjs',
+      'lifecycle.mjs',
+      'github.mjs',
+      'modelscope.mjs',
+      'redskill.mjs',
+      'recycle.mjs',
+      'installer.mjs'
+    ].map((f) => path.join(__dirname, 'lib', f))
   ];
   const readCodeSig = () =>
     watchedPaths
@@ -575,7 +602,7 @@ if (!isStandalone && hasSidecarSdkEnv) {
       }
       if (url.pathname === '/api/inventory') {
         try {
-          sendJson(res, 200, scanInventory(dataDir));
+          sendJson(res, 200, getInventoryWithPresets());
         } catch (err) {
           sendJson(res, 500, { error: err?.message || String(err) });
         }
@@ -609,6 +636,22 @@ if (!isStandalone && hasSidecarSdkEnv) {
           }
           if (url.pathname === '/api/update-all') {
             sendJson(res, 200, handleStartUpdateAll());
+            return;
+          }
+          if (url.pathname === '/api/plugin/toggle') {
+            sendJson(res, 200, await togglePluginState(dataDir, data?.id, data?.enabled));
+            return;
+          }
+          if (url.pathname === '/api/presets/apply') {
+            sendJson(res, 200, await applyPreset(dataDir, data?.presetId));
+            return;
+          }
+          if (url.pathname === '/api/presets/save') {
+            sendJson(res, 200, saveCustomPreset(dataDir, data));
+            return;
+          }
+          if (url.pathname === '/api/presets/delete') {
+            sendJson(res, 200, deleteCustomPreset(dataDir, data?.presetId));
             return;
           }
           if (url.pathname === '/api/inspect-repo') {

@@ -14,6 +14,7 @@ Antigravity 原生侧边栏与辅助面板 UI 插件（本地插件目录名 `ex
 - **全局盘点与软链去重**：自动扫描 `~/.gemini/config/plugins/`、`~/.gemini/config/skills/` 与 `~/.agents/skills/`，对 Junction 软链自动去重，并清晰区分外部插件、独立 Skill、社区专属插件与官方商店插件。
 - **零 API 限流查更新**：GitHub 源与魔搭（ModelScope）源均基于 `git ls-remote` 零限流检查最新 Commit 与版本；RedSkill 商店源基于官方 manifest 检查版本与 SHA-256 变更。
 - **单插件多源追踪与局部更新（v1.3.0）**：支持同一 Plugin 内不同 Skill 分别绑定独立上游（例如同时追踪 GitHub 源与魔搭源），支持单 Skill 或整包局部更新，完整保留 `plugin.json` 及未更新的兄弟 Skill。
+- **插件启停开关、上下文预算条与场景预设（v1.4.0）**：基于官方 `agy plugin enable/disable` 命令实时切换插件启用状态（内置 `extension-hub` 自身防误关保护，永不手改 `config.json`），实时统计注入系统上下文的 Skill 数量并给出健康/偏高/截断预警，支持「日常轻量 / 产品规划 / 营销增长 / 自定义预设」一键切换。
 - **暂存校验 + 回收站安全原地更新**：更新前先在暂存区组装并通过 `agy plugin validate` 校验，再将旧版本安全移入 **Windows 回收站**（可随时恢复），绝不执行永久删除命令，也不会手改 `config.json`。
 - **三源一键安装与自动洁净过滤**：支持 GitHub 仓库、**魔搭 ModelScope**（自动剔除 `.git` 与 macOS `._*` 垃圾文件）与 **RedSkill 商店**（强制 SHA-256 校验、纯文档安全审计与缺失 Frontmatter 自动兼容），一键安装为独立全局 Skill 或原生 Plugin。
 

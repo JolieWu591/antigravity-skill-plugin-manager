@@ -19,6 +19,8 @@ const state = {
   manageRsTargetKey: null,
   bindTargetKey: null,
   bindSkillDir: null,
+  applyingPreset: false,
+  toastTimer: null,
   activeJobId: null,
   jobTimer: null
 };
@@ -26,6 +28,13 @@ const state = {
 const els = {
   summaryPill: document.getElementById('summary-pill'),
   summaryMeta: document.getElementById('summary-meta'),
+  budgetPanel: document.getElementById('budget-panel'),
+  budgetLevelPill: document.getElementById('budget-level-pill'),
+  budgetMeta: document.getElementById('budget-meta'),
+  budgetBarFill: document.getElementById('budget-bar-fill'),
+  presetsList: document.getElementById('presets-list'),
+  btnOpenSavePreset: document.getElementById('btn-open-save-preset'),
+  toggleToast: document.getElementById('toggle-toast'),
   btnCheckAll: document.getElementById('btn-check-all'),
   btnUpdateAll: document.getElementById('btn-update-all'),
   btnOpenAdd: document.getElementById('btn-open-add'),
@@ -120,7 +129,15 @@ const els = {
   bindBranch: document.getElementById('bind-branch'),
   bindSubpath: document.getElementById('bind-subpath'),
   bindError: document.getElementById('bind-error'),
-  btnConfirmBind: document.getElementById('btn-confirm-bind')
+  btnConfirmBind: document.getElementById('btn-confirm-bind'),
+  presetModal: document.getElementById('preset-modal'),
+  btnClosePreset: document.getElementById('btn-close-preset'),
+  btnCancelPreset: document.getElementById('btn-cancel-preset'),
+  presetNameInput: document.getElementById('preset-name-input'),
+  presetDescInput: document.getElementById('preset-desc-input'),
+  presetPreviewList: document.getElementById('preset-preview-list'),
+  presetError: document.getElementById('preset-error'),
+  btnConfirmPreset: document.getElementById('btn-confirm-preset')
 };
 
 async function apiFetch(path, options = {}) {
@@ -190,6 +207,55 @@ function renderSummary() {
   }
 
   els.summaryMeta.textContent = `上次检查: ${formatTime(inv.lastCheckAllAt)} · 已追踪上游 ${s.trackableCount} 项 · 全部插件/Skill 共 ${s.totalCount} 项`;
+  renderBudgetAndPresets();
+}
+
+function renderBudgetAndPresets() {
+  const inv = state.inventory;
+  if (!inv) return;
+  const b = inv.summary?.budget;
+  if (b) {
+    if (b.budgetLevel === 'over') {
+      els.budgetLevelPill.className = 'pill pill-err';
+      els.budgetLevelPill.textContent = '易触发上下文截断';
+    } else if (b.budgetLevel === 'warn') {
+      els.budgetLevelPill.className = 'pill pill-warn';
+      els.budgetLevelPill.textContent = '偏高 · 建议按需关闭';
+    } else {
+      els.budgetLevelPill.className = 'pill pill-ok';
+      els.budgetLevelPill.textContent = '预算健康';
+    }
+
+    const cmdNote = b.activeCommandSkills > 0 ? ` · 另有 ${b.activeCommandSkills} 个仅手动 /命令` : '';
+    els.budgetMeta.textContent = `注入上下文 ${b.activeContextSkills} 个（插件 ${b.pluginContextSkills} + 独立 Skill ${b.standaloneContextSkills}）${cmdNote} · 已启用插件 ${b.enabledPluginCount}/${b.totalPluginCount}`;
+
+    const pct = Math.min(100, Math.round((b.activeContextSkills / 120) * 100));
+    els.budgetBarFill.style.width = `${pct}%`;
+    els.budgetBarFill.className = `budget-fill is-${b.budgetLevel}`;
+  }
+
+  const presets = Array.isArray(inv.presets) ? inv.presets : [];
+  if (presets.length === 0) {
+    els.presetsList.innerHTML = '<span class="mono-muted">暂无外部插件可切换</span>';
+    return;
+  }
+
+  els.presetsList.innerHTML = presets
+    .map((p) => {
+      const activeCls = p.isActive ? 'active' : '';
+      const tip = `${p.description ? `${p.description} · ` : ''}预计上下文 Skill: ${p.estimatedContextSkills} 个（开启 ${p.enabledCount} 个外部插件）`;
+      const delBtn = !p.builtin
+        ? `<button type="button" class="preset-del" data-action="delete-preset" data-preset-id="${escapeHtml(
+            p.id
+          )}" title="删除自定义预设">×</button>`
+        : '';
+      return `<span class="preset-chip ${activeCls}" title="${escapeHtml(tip)}">
+        <button type="button" class="preset-apply" data-action="apply-preset" data-preset-id="${escapeHtml(
+          p.id
+        )}" ${state.applyingPreset ? 'disabled' : ''}>${escapeHtml(p.name)}</button>${delBtn}
+      </span>`;
+    })
+    .join('');
 }
 
 function filterItems(items) {
@@ -267,46 +333,70 @@ function getStatusBadge(item) {
   return '<span class="pill pill-neutral">待检查</span>';
 }
 
+function renderPluginSwitch(item) {
+  if (item.kind !== 'plugin') return '';
+  const checked = !item.disabled;
+  const busy = state.busyKeys.has(item.key) || state.applyingPreset;
+  if (item.category === 'self') {
+    return `<label class="switch is-locked" title="扩展中心自身常驻保护，不可停用">
+      <input type="checkbox" checked disabled />
+      <span class="switch-track"><span class="switch-thumb"></span></span>
+      <span class="switch-text">常驻</span>
+    </label>`;
+  }
+  const label = checked ? '已启用' : '已停用';
+  return `<label class="switch ${checked ? 'is-on' : 'is-off'}" title="${
+    checked ? '点击停用该插件（不删除文件）' : '点击启用该插件'
+  }">
+    <input type="checkbox" data-action="toggle-plugin" data-key="${escapeHtml(item.key)}" data-plugin-id="${escapeHtml(
+    item.id
+  )}" ${checked ? 'checked' : ''} ${busy ? 'disabled' : ''} />
+    <span class="switch-track"><span class="switch-thumb"></span></span>
+    <span class="switch-text">${label}</span>
+  </label>`;
+}
+
 function renderCardActions(item) {
   const busy = state.busyKeys.has(item.key);
   const parts = [];
   const tracked = hasTrackedUpstream(item);
 
-  if (item.category === 'official' || item.category === 'self') {
-    return '';
-  }
-
-  if (tracked) {
-    parts.push(
-      `<button class="btn btn-sm" data-action="check" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>${busy ? '处理中...' : '查更新'}</button>`
-    );
-  }
-
-  if (item.updateMode === 'auto-update' && tracked) {
-    if (item.status === 'update-available') {
+  if (item.category !== 'official' && item.category !== 'self') {
+    if (tracked) {
       parts.push(
-        `<button class="btn btn-sm btn-primary" data-action="update" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>立即更新</button>`
-      );
-    } else {
-      parts.push(
-        `<button class="btn btn-sm" data-action="update" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>重新同步</button>`
+        `<button class="btn btn-sm" data-action="check" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>${busy ? '处理中...' : '查更新'}</button>`
       );
     }
-    if (item.sourceType === 'redskill' && item.kind === 'plugin') {
+
+    if (item.updateMode === 'auto-update' && tracked) {
+      if (item.status === 'update-available') {
+        parts.push(
+          `<button class="btn btn-sm btn-primary" data-action="update" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>立即更新</button>`
+        );
+      } else {
+        parts.push(
+          `<button class="btn btn-sm" data-action="update" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>重新同步</button>`
+        );
+      }
+      if (item.sourceType === 'redskill' && item.kind === 'plugin') {
+        parts.push(
+          `<button class="btn btn-sm" data-action="manage-redskill" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>管理 Skill</button>`
+        );
+      }
+    } else if (item.updateMode === 'release-only' && item.repoUrl) {
+      const releaseHref = item.latestUrl || `${item.repoUrl}/releases`;
       parts.push(
-        `<button class="btn btn-sm" data-action="manage-redskill" data-key="${escapeHtml(item.key)}" ${busy ? 'disabled' : ''}>管理 Skill</button>`
+        `<a class="btn btn-sm" href="${escapeHtml(releaseHref)}" target="_blank" rel="noreferrer">查看 Release ↗</a>`
+      );
+    } else if (!tracked) {
+      parts.push(
+        `<button class="btn btn-sm btn-accent" data-action="bind" data-key="${escapeHtml(item.key)}">绑定上游源</button>`
       );
     }
-  } else if (item.updateMode === 'release-only' && item.repoUrl) {
-    const releaseHref = item.latestUrl || `${item.repoUrl}/releases`;
-    parts.push(
-      `<a class="btn btn-sm" href="${escapeHtml(releaseHref)}" target="_blank" rel="noreferrer">查看 Release ↗</a>`
-    );
-  } else if (!tracked) {
-    parts.push(
-      `<button class="btn btn-sm btn-accent" data-action="bind" data-key="${escapeHtml(item.key)}">绑定上游源</button>`
-    );
   }
+
+  const switchHtml = renderPluginSwitch(item);
+  if (switchHtml) parts.push(switchHtml);
 
   return parts.join('');
 }
@@ -494,7 +584,7 @@ function renderCards() {
               : '';
 
       return `
-      <article class="ext-card">
+      <article class="ext-card ${item.disabled ? 'is-disabled' : ''}">
         <div class="ext-card-top">
           <div class="ext-title-block">
             <div class="ext-title-line">
@@ -1175,6 +1265,140 @@ async function unbindSource() {
   }
 }
 
+function showToggleToast(message, isError = false) {
+  if (!els.toggleToast) return;
+  if (state.toastTimer) {
+    clearTimeout(state.toastTimer);
+    state.toastTimer = null;
+  }
+  els.toggleToast.className = `toggle-toast ${isError ? 'is-error' : 'is-ok'}`;
+  els.toggleToast.textContent = message;
+  els.toggleToast.hidden = false;
+  state.toastTimer = setTimeout(() => {
+    els.toggleToast.hidden = true;
+  }, 5500);
+}
+
+async function togglePlugin(key, pluginId, enabled) {
+  state.busyKeys.add(key);
+  renderCards();
+  try {
+    const res = await apiFetch('/api/plugin/toggle', {
+      method: 'POST',
+      body: { id: pluginId, enabled }
+    });
+    state.inventory = { ...res.inventory, presets: res.presets };
+    showToggleToast(`已${enabled ? '启用' : '停用'} ${pluginId}（写入官方配置，将在下一轮对话或 Ctrl+R 刷新后生效）。`);
+  } catch (err) {
+    showToggleToast(`切换 ${pluginId} 失败: ${err.message}`, true);
+  } finally {
+    state.busyKeys.delete(key);
+    renderSummary();
+    renderCards();
+  }
+}
+
+async function applyPreset(presetId) {
+  if (!presetId || state.applyingPreset) return;
+  state.applyingPreset = true;
+  renderSummary();
+  renderCards();
+  try {
+    const res = await apiFetch('/api/presets/apply', {
+      method: 'POST',
+      body: { presetId }
+    });
+    state.inventory = { ...res.inventory, presets: res.presets };
+    const changedCount = res.changed?.length || 0;
+    const summaryText =
+      changedCount > 0
+        ? `已切换到「${res.presetName}」（调整 ${changedCount} 个外部插件，将在下一轮对话或 Ctrl+R 刷新后生效）。`
+        : `当前外部插件状态已符合「${res.presetName}」，无需调整。`;
+    showToggleToast(summaryText);
+  } catch (err) {
+    showToggleToast(`切换预设失败: ${err.message}`, true);
+  } finally {
+    state.applyingPreset = false;
+    renderSummary();
+    renderCards();
+  }
+}
+
+function openPresetModal() {
+  const externalPlugins = (state.inventory?.items || []).filter(
+    (item) => item.kind === 'plugin' && item.category === 'external-plugin'
+  );
+  els.presetNameInput.value = '';
+  els.presetDescInput.value = '';
+  els.presetError.hidden = true;
+  els.presetPreviewList.innerHTML =
+    externalPlugins.length > 0
+      ? externalPlugins
+          .map(
+            (p) => `<div class="preview-skill-item">
+              <span class="pill ${p.disabled ? 'pill-neutral' : 'pill-ok'}">${p.disabled ? '停用' : '启用'}</span>
+              <strong>${escapeHtml(p.displayName)}</strong>
+              <span class="mono-muted">${escapeHtml(p.id)} (${p.skillCount} Skill)</span>
+            </div>`
+          )
+          .join('')
+      : '<div class="mono-muted">当前未检测到外部插件</div>';
+  els.presetModal.hidden = false;
+  els.presetNameInput.focus();
+}
+
+function closePresetModal() {
+  els.presetModal.hidden = true;
+}
+
+async function confirmSavePreset() {
+  const name = els.presetNameInput.value.trim();
+  if (!name) {
+    els.presetError.hidden = false;
+    els.presetError.textContent = '请输入预设名称';
+    return;
+  }
+  els.btnConfirmPreset.disabled = true;
+  els.presetError.hidden = true;
+  try {
+    const res = await apiFetch('/api/presets/save', {
+      method: 'POST',
+      body: {
+        name,
+        description: els.presetDescInput.value.trim()
+      }
+    });
+    if (state.inventory) {
+      state.inventory.presets = res.presets;
+    }
+    closePresetModal();
+    renderBudgetAndPresets();
+    showToggleToast(`已保存场景预设「${res.preset?.name || name}」。`);
+  } catch (err) {
+    els.presetError.hidden = false;
+    els.presetError.textContent = err.message;
+  } finally {
+    els.btnConfirmPreset.disabled = false;
+  }
+}
+
+async function deletePreset(presetId) {
+  if (!presetId) return;
+  try {
+    const res = await apiFetch('/api/presets/delete', {
+      method: 'POST',
+      body: { presetId }
+    });
+    if (state.inventory) {
+      state.inventory.presets = res.presets;
+    }
+    renderBudgetAndPresets();
+    showToggleToast('已删除自定义场景预设。');
+  } catch (err) {
+    showToggleToast(`删除预设失败: ${err.message}`, true);
+  }
+}
+
 // Event listeners
 els.btnCheckAll.addEventListener('click', checkAll);
 els.btnUpdateAll.addEventListener('click', startUpdateAll);
@@ -1241,6 +1465,33 @@ els.cardsContainer.addEventListener('click', (e) => {
     void refreshInventory();
   }
 });
+
+els.cardsContainer.addEventListener('change', (e) => {
+  const input = e.target.closest('input[data-action="toggle-plugin"]');
+  if (!input) return;
+  const key = input.dataset.key;
+  const pluginId = input.dataset.pluginId;
+  if (!key || !pluginId) return;
+  void togglePlugin(key, pluginId, input.checked);
+});
+
+els.presetsList.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+  const action = btn.dataset.action;
+  const presetId = btn.dataset.presetId;
+  if (action === 'apply-preset' && presetId) {
+    void applyPreset(presetId);
+  } else if (action === 'delete-preset' && presetId) {
+    e.stopPropagation();
+    void deletePreset(presetId);
+  }
+});
+
+els.btnOpenSavePreset.addEventListener('click', openPresetModal);
+els.btnClosePreset.addEventListener('click', closePresetModal);
+els.btnCancelPreset.addEventListener('click', closePresetModal);
+els.btnConfirmPreset.addEventListener('click', confirmSavePreset);
 
 els.btnToggleDrawer.addEventListener('click', () => {
   const collapsed = els.jobDrawer.classList.toggle('collapsed');

@@ -17,6 +17,7 @@ export function loadRegistry(dataDir) {
         return {
           version: parsed.version || REGISTRY_VERSION,
           lastCheckAllAt: parsed.lastCheckAllAt || null,
+          presets: Array.isArray(parsed.presets) ? parsed.presets : [],
           items: parsed.items && typeof parsed.items === 'object' ? parsed.items : {}
         };
       }
@@ -27,6 +28,7 @@ export function loadRegistry(dataDir) {
   return {
     version: REGISTRY_VERSION,
     lastCheckAllAt: null,
+    presets: [],
     items: {}
   };
 }
@@ -39,6 +41,7 @@ export function saveRegistry(dataDir, registry) {
     {
       version: REGISTRY_VERSION,
       lastCheckAllAt: registry.lastCheckAllAt || null,
+      presets: Array.isArray(registry.presets) ? registry.presets : [],
       items: registry.items || {}
     },
     null,

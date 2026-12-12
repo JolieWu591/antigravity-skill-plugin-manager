@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "extension-hub",
   "displayName": "扩展与技能管理器",
-  "version": "1.3.0",
-  "description": "统一盘点本机已安装的外部 Plugin 与独立 Skill，支持 GitHub 仓库、魔搭 ModelScope 与 RedSkill 商店更新检查、单插件内按 Skill 多源追踪、回收站安全备份原地更新及一键安装。",
+  "version": "1.4.0",
+  "description": "统一盘点本机已安装的外部 Plugin 与独立 Skill，支持一键启停插件与场景预设切换、活跃 Skill 上下文预算监控、GitHub / 魔搭 / RedSkill 更新检查、单插件多源追踪及回收站安全更新。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "JolieWu591",

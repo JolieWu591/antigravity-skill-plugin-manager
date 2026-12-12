@@ -38,6 +38,14 @@ const { moveToRecycleBin } = await import(pathToUrl(path.join(SERVER_DIR, 'lib',
 const { getPluginStatus, installPlugin, RUNTIME_ENTRIES, uninstallPlugin } = await import(
   pathToUrl(path.join(REPO_ROOT, 'install.mjs'))
 );
+const {
+  SELF_PLUGIN_ID,
+  applyPreset,
+  deleteCustomPreset,
+  listPresets,
+  saveCustomPreset,
+  togglePluginState
+} = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'lifecycle.mjs')));
 
 function buildTestZip(entries) {
   const localParts = [];
@@ -230,7 +238,7 @@ test('6. install.mjs deploys pure runtime entries and cleanly uninstalls to Recy
   try {
     const res = await installPlugin({ targetDir, skipValidate: true });
     assert.equal(res.ok, true);
-    assert.equal(res.version, '1.3.0');
+    assert.equal(res.version, '1.4.0');
 
     const deployedEntries = fs.readdirSync(targetDir).sort();
     assert.deepEqual(deployedEntries, [...RUNTIME_ENTRIES].sort());
@@ -875,7 +883,7 @@ test('18. standalone HTTP server exposes ModelScope tab and validates new endpoi
     assert.ok(html.includes('支持 GitHub / 魔搭 ModelScope'));
 
     const health = await (await fetch(`${baseUrl}/api/health`)).json();
-    assert.equal(health.version, '1.3.0');
+    assert.equal(health.version, '1.4.0');
 
     const badInspect = await fetch(`${baseUrl}/api/modelscope/inspect`, {
       method: 'POST',
@@ -885,6 +893,367 @@ test('18. standalone HTTP server exposes ModelScope tab and validates new endpoi
     assert.equal(badInspect.status, 500);
     const badJson = await badInspect.json();
     assert.ok(badJson.error);
+  } finally {
+    child.kill();
+    await recycleIfWindows(tmpDataDir);
+  }
+});
+
+test('19. scanner respects configJson.enabled precedence and computes summary.budget', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-budget-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const pluginsDir = path.join(tmpRoot, 'plugins');
+  const globalSkillsDir = path.join(tmpRoot, 'global-skills');
+  const agentsSkillsDir = path.join(tmpRoot, 'agents-skills');
+
+  const writeSkill = (dir, name, disableModel = false) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'SKILL.md'),
+      `---\nname: ${name}\ndescription: test skill ${name}\n${disableModel ? 'disable-model-invocation: true\n' : ''}---\n# ${name}\n`,
+      'utf8'
+    );
+  };
+
+  try {
+    // Plugin A: manifest disabled=true, overridden by configJson enabled=true (2 context + 1 command)
+    fs.mkdirSync(path.join(pluginsDir, 'pack-a'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginsDir, 'pack-a', 'plugin.json'),
+      JSON.stringify({ name: 'pack-a', disabled: true }),
+      'utf8'
+    );
+    writeSkill(path.join(pluginsDir, 'pack-a', 'skills', 'a1'), 'a1', false);
+    writeSkill(path.join(pluginsDir, 'pack-a', 'skills', 'a2'), 'a2', false);
+    writeSkill(path.join(pluginsDir, 'pack-a', 'skills', 'a-cmd'), 'a-cmd', true);
+
+    // Plugin B: manifest disabled=true, no config override => stays disabled (65 context skills should not count)
+    fs.mkdirSync(path.join(pluginsDir, 'pack-b'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginsDir, 'pack-b', 'plugin.json'),
+      JSON.stringify({ name: 'pack-b', disabled: true }),
+      'utf8'
+    );
+    for (let i = 0; i < 65; i += 1) {
+      writeSkill(path.join(pluginsDir, 'pack-b', 'skills', `b${i}`), `b${i}`, false);
+    }
+
+    // Plugin C: enabled=false in configJson => disabled
+    fs.mkdirSync(path.join(pluginsDir, 'pack-c'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginsDir, 'pack-c', 'plugin.json'),
+      JSON.stringify({ name: 'pack-c' }),
+      'utf8'
+    );
+    writeSkill(path.join(pluginsDir, 'pack-c', 'skills', 'c1'), 'c1', false);
+
+    // Standalone skills: 1 context skill + 1 command-only skill
+    writeSkill(path.join(globalSkillsDir, 'solo-ctx'), 'solo-ctx', false);
+    writeSkill(path.join(agentsSkillsDir, 'solo-cmd'), 'solo-cmd', true);
+
+    const invOk = scanInventory(dataDir, {
+      pluginsDir,
+      globalSkillsDir,
+      agentsSkillsDir,
+      configJson: {
+        plugins: {
+          'pack-a': { enabled: true },
+          'pack-c': { enabled: false }
+        }
+      }
+    });
+
+    const pA = invOk.items.find((x) => x.id === 'pack-a');
+    const pB = invOk.items.find((x) => x.id === 'pack-b');
+    const pC = invOk.items.find((x) => x.id === 'pack-c');
+    assert.equal(pA.disabled, false);
+    assert.equal(pB.disabled, true);
+    assert.equal(pC.disabled, true);
+
+    assert.equal(invOk.summary.budget.enabledPluginCount, 1);
+    assert.equal(invOk.summary.budget.totalPluginCount, 3);
+    assert.equal(invOk.summary.budget.pluginContextSkills, 2);
+    assert.equal(invOk.summary.budget.standaloneContextSkills, 1);
+    assert.equal(invOk.summary.budget.activeContextSkills, 3);
+    assert.equal(invOk.summary.budget.activeCommandSkills, 2);
+    assert.equal(invOk.summary.budget.budgetLevel, 'ok');
+
+    // Now enable pack-b (2 + 65 + 1 = 68 => warn)
+    const invWarn = scanInventory(dataDir, {
+      pluginsDir,
+      globalSkillsDir,
+      agentsSkillsDir,
+      configJson: {
+        plugins: {
+          'pack-a': { enabled: true },
+          'pack-b': { enabled: true },
+          'pack-c': { enabled: false }
+        }
+      }
+    });
+    assert.equal(invWarn.summary.budget.activeContextSkills, 68);
+    assert.equal(invWarn.summary.budget.budgetLevel, 'warn');
+
+    // Add 40 more skills to pack-a (108 => over)
+    for (let i = 0; i < 40; i += 1) {
+      writeSkill(path.join(pluginsDir, 'pack-a', 'skills', `extra${i}`), `extra${i}`, false);
+    }
+    const invOver = scanInventory(dataDir, {
+      pluginsDir,
+      globalSkillsDir,
+      agentsSkillsDir,
+      configJson: {
+        plugins: {
+          'pack-a': { enabled: true },
+          'pack-b': { enabled: true },
+          'pack-c': { enabled: false }
+        }
+      }
+    });
+    assert.equal(invOver.summary.budget.activeContextSkills, 108);
+    assert.equal(invOver.summary.budget.budgetLevel, 'over');
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('20. lifecycle togglePluginState validates targets, protects self, and serializes CLI calls', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-life-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const pluginsDir = path.join(tmpRoot, 'plugins');
+  const globalSkillsDir = path.join(tmpRoot, 'global-skills');
+  const agentsSkillsDir = path.join(tmpRoot, 'agents-skills');
+
+  try {
+    fs.mkdirSync(path.join(pluginsDir, SELF_PLUGIN_ID, 'sidecars', 'hub_server'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginsDir, SELF_PLUGIN_ID, 'plugin.json'),
+      JSON.stringify({ name: SELF_PLUGIN_ID }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(pluginsDir, 'alpha-pack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginsDir, 'alpha-pack', 'plugin.json'),
+      JSON.stringify({ name: 'alpha-pack' }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(pluginsDir, 'beta-pack'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginsDir, 'beta-pack', 'plugin.json'),
+      JSON.stringify({ name: 'beta-pack' }),
+      'utf8'
+    );
+    fs.mkdirSync(path.join(globalSkillsDir, 'solo-skill'), { recursive: true });
+    fs.writeFileSync(
+      path.join(globalSkillsDir, 'solo-skill', 'SKILL.md'),
+      '---\nname: solo-skill\ndescription: solo\n---\n',
+      'utf8'
+    );
+
+    const scanOpts = { pluginsDir, globalSkillsDir, agentsSkillsDir, configJson: { plugins: {} } };
+    const calls = [];
+    const activeEvents = [];
+    let inflight = 0;
+    const mockRunAgy = async (args) => {
+      inflight += 1;
+      activeEvents.push(inflight);
+      calls.push(args);
+      await new Promise((r) => setTimeout(r, 25));
+      inflight -= 1;
+      return { stdout: 'ok', stderr: '' };
+    };
+
+    await assert.rejects(
+      () => togglePluginState(dataDir, SELF_PLUGIN_ID, false, { runAgy: mockRunAgy, scanOpts }),
+      /受保护|不允许/
+    );
+    await assert.rejects(
+      () => togglePluginState(dataDir, 'non-existent', false, { runAgy: mockRunAgy, scanOpts }),
+      /未找到/
+    );
+    await assert.rejects(
+      () => togglePluginState(dataDir, 'solo-skill', false, { runAgy: mockRunAgy, scanOpts }),
+      /未找到/
+    );
+    assert.equal(calls.length, 0);
+
+    const [r1, r2] = await Promise.all([
+      togglePluginState(dataDir, 'alpha-pack', false, { runAgy: mockRunAgy, scanOpts }),
+      togglePluginState(dataDir, 'beta-pack', true, { runAgy: mockRunAgy, scanOpts })
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.deepEqual(calls, [
+      ['plugin', 'disable', 'alpha-pack'],
+      ['plugin', 'enable', 'beta-pack']
+    ]);
+    assert.ok(activeEvents.every((n) => n === 1), 'CLI mutations must run serially');
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('21. presets scope strictly to external-plugin, persist across upsertRegistryItem, and diff-apply', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-presets-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const pluginsDir = path.join(tmpRoot, 'plugins');
+  const globalSkillsDir = path.join(tmpRoot, 'global-skills');
+  const agentsSkillsDir = path.join(tmpRoot, 'agents-skills');
+
+  const writePlugin = (dir, skillCount, extra = {}) => {
+    fs.mkdirSync(path.join(pluginsDir, dir), { recursive: true });
+    if (extra.hasSidecars) {
+      fs.mkdirSync(path.join(pluginsDir, dir, 'sidecars'), { recursive: true });
+    }
+    fs.writeFileSync(
+      path.join(pluginsDir, dir, 'plugin.json'),
+      JSON.stringify({ name: dir }),
+      'utf8'
+    );
+    for (let i = 0; i < skillCount; i += 1) {
+      const sd = path.join(pluginsDir, dir, 'skills', `s${i}`);
+      fs.mkdirSync(sd, { recursive: true });
+      fs.writeFileSync(path.join(sd, 'SKILL.md'), `---\nname: ${dir}-s${i}\ndescription: d\n---\n`, 'utf8');
+    }
+  };
+
+  try {
+    writePlugin('pm-skills', 25);
+    writePlugin('marketing-skills', 22);
+    writePlugin('light-ext', 3);
+    writePlugin('gdocs', 1); // official via configJson
+    writePlugin('chuanban-diag', 0, { hasSidecars: true }); // community-installer
+    writePlugin(SELF_PLUGIN_ID, 0, { hasSidecars: true }); // self
+
+    const configState = {
+      plugins: {
+        gdocs: { enabled: true, installedFrom: { marketplace: 'antigravity-plugins-official' } },
+        'pm-skills': { enabled: true },
+        'marketing-skills': { enabled: true },
+        'light-ext': { enabled: true }
+      }
+    };
+    const scanOpts = { pluginsDir, globalSkillsDir, agentsSkillsDir, configJson: configState };
+
+    const inv = scanInventory(dataDir, scanOpts);
+    const presets = listPresets(dataDir, inv);
+    const daily = presets.find((p) => p.id === 'builtin:daily-light');
+    assert.ok(daily);
+    assert.deepEqual(daily.states, {
+      'light-ext': true,
+      'marketing-skills': false,
+      'pm-skills': false
+    });
+    assert.equal('gdocs' in daily.states, false);
+    assert.equal('chuanban-diag' in daily.states, false);
+    assert.equal(SELF_PLUGIN_ID in daily.states, false);
+    assert.equal(daily.estimatedContextSkills, 4); // light-ext(3) + gdocs(1)
+
+    const saved = saveCustomPreset(
+      dataDir,
+      { name: '我的规划模式', description: '仅开 PM 与轻量包' },
+      { scanOpts }
+    );
+    assert.equal(saved.ok, true);
+    assert.ok(saved.preset.id.startsWith('custom:'));
+
+    // Verify upsertRegistryItem does NOT wipe custom presets
+    upsertRegistryItem(dataDir, 'plugin:light-ext', { status: 'up-to-date' });
+    const regAfter = loadRegistry(dataDir);
+    assert.equal(regAfter.presets.length, 1);
+    assert.equal(regAfter.presets[0].name, '我的规划模式');
+
+    // Verify applyPreset only calls runAgy for changed external plugins
+    const cliCalls = [];
+    const mockRunAgy = async (args) => {
+      cliCalls.push(args);
+      const [, action, id] = args;
+      configState.plugins[id] = { ...(configState.plugins[id] || {}), enabled: action === 'enable' };
+      return { stdout: 'ok', stderr: '' };
+    };
+
+    const applied = await applyPreset(dataDir, 'builtin:daily-light', { runAgy: mockRunAgy, scanOpts });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.changed.length, 2); // pm-skills & marketing-skills disabled; light-ext unchanged
+    assert.deepEqual(cliCalls.sort((a, b) => a[2].localeCompare(b[2])), [
+      ['plugin', 'disable', 'marketing-skills'],
+      ['plugin', 'disable', 'pm-skills']
+    ]);
+
+    assert.throws(() => deleteCustomPreset(dataDir, 'builtin:daily-light'), /内置/);
+    const del = deleteCustomPreset(dataDir, saved.preset.id, { scanOpts });
+    assert.equal(del.ok, true);
+    assert.equal(loadRegistry(dataDir).presets.length, 0);
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('22. standalone HTTP server exposes budget UI, presets endpoints, and self-disable guard', async () => {
+  const tmpDataDir = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-srv-v14-'));
+  const serverPath = path.join(SERVER_DIR, 'server.mjs');
+  const child = spawn(
+    process.execPath,
+    [serverPath, '--standalone', '--port', '0', '--data-dir', tmpDataDir],
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+  );
+
+  try {
+    const baseUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for standalone server')), 10000);
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString();
+        const m = buf.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      child.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Server exited early (${code}): ${buf}`));
+      });
+    });
+
+    const html = await (await fetch(`${baseUrl}/global`)).text();
+    assert.ok(html.includes('id="budget-panel"'));
+    assert.ok(html.includes('id="presets-list"'));
+    assert.ok(html.includes('id="preset-modal"'));
+
+    const invRes = await fetch(`${baseUrl}/api/inventory`);
+    assert.equal(invRes.status, 200);
+    const inv = await invRes.json();
+    assert.ok(inv.summary?.budget);
+    assert.ok(Array.isArray(inv.presets));
+
+    const selfToggle = await fetch(`${baseUrl}/api/plugin/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'extension-hub', enabled: false })
+    });
+    assert.ok(selfToggle.status >= 400);
+    const selfToggleJson = await selfToggle.json();
+    assert.ok(selfToggleJson.error);
+
+    const saveRes = await fetch(`${baseUrl}/api/presets/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'HTTP测试预设', description: 'temp' })
+    });
+    assert.equal(saveRes.status, 200);
+    const saved = await saveRes.json();
+    assert.equal(saved.ok, true);
+    assert.ok(saved.preset?.id?.startsWith('custom:'));
+
+    const delRes = await fetch(`${baseUrl}/api/presets/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presetId: saved.preset.id })
+    });
+    assert.equal(delRes.status, 200);
+    const delJson = await delRes.json();
+    assert.equal(delJson.ok, true);
   } finally {
     child.kill();
     await recycleIfWindows(tmpDataDir);

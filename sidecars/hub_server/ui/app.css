@@ -884,3 +884,234 @@ body {
   color: var(--hub-warn-fg);
   font-weight: 600;
 }
+
+/* Budget meter & scene presets */
+.budget-panel {
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px dashed var(--hub-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.budget-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.budget-label-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.budget-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.budget-meta {
+  font-size: 11.5px;
+  color: var(--hub-muted);
+}
+
+.budget-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--hub-soft);
+  overflow: hidden;
+}
+
+.budget-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease, background 0.2s ease;
+}
+
+.budget-fill.is-ok {
+  background: var(--hub-ok-fg);
+}
+
+.budget-fill.is-warn {
+  background: var(--hub-warn-fg);
+}
+
+.budget-fill.is-over {
+  background: var(--hub-err-fg);
+}
+
+.presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.presets-label {
+  font-size: 11.5px;
+  color: var(--hub-muted);
+  font-weight: 550;
+}
+
+.presets-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
+.preset-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--hub-border);
+  background: var(--hub-soft);
+  border-radius: 999px;
+  overflow: hidden;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.preset-chip.active {
+  background: color-mix(in srgb, var(--hub-primary) 13%, var(--hub-card));
+  border-color: color-mix(in srgb, var(--hub-primary) 55%, var(--hub-border));
+}
+
+.preset-apply {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--hub-fg);
+  font-size: 11.5px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.preset-chip.active .preset-apply {
+  color: var(--hub-primary);
+  font-weight: 600;
+}
+
+.preset-apply:hover:not(:disabled) {
+  background: var(--hub-hover);
+}
+
+.preset-apply:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.preset-del {
+  appearance: none;
+  border: none;
+  border-left: 1px solid var(--hub-border);
+  background: transparent;
+  color: var(--hub-muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 7px 4px;
+  cursor: pointer;
+}
+
+.preset-del:hover {
+  color: var(--hub-err-fg);
+  background: var(--hub-err-bg);
+}
+
+/* Toggle switch & disabled card state */
+.ext-card.is-disabled {
+  opacity: 0.72;
+}
+
+.ext-card.is-disabled .ext-name {
+  color: var(--hub-muted);
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 4px;
+}
+
+.switch input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.switch-track {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hub-fg) 22%, transparent);
+  transition: background 0.18s ease;
+  flex-shrink: 0;
+}
+
+.switch-thumb {
+  position: absolute;
+  top: 2.5px;
+  left: 2.5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 0.18s ease;
+}
+
+.switch input:checked + .switch-track {
+  background: var(--hub-primary);
+}
+
+.switch input:checked + .switch-track .switch-thumb {
+  transform: translateX(15px);
+}
+
+.switch input:disabled + .switch-track {
+  opacity: 0.55;
+}
+
+.switch.is-locked {
+  cursor: not-allowed;
+}
+
+.switch-text {
+  font-size: 11.5px;
+  color: var(--hub-muted);
+  min-width: 34px;
+}
+
+.switch.is-on .switch-text {
+  color: var(--hub-primary);
+  font-weight: 550;
+}
+
+.toggle-toast {
+  padding: 8px 13px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px solid var(--hub-border);
+}
+
+.toggle-toast.is-ok {
+  background: var(--hub-ok-bg);
+  border-color: color-mix(in srgb, var(--hub-ok-fg) 30%, transparent);
+  color: var(--hub-ok-fg);
+}
+
+.toggle-toast.is-error {
+  background: var(--hub-err-bg);
+  border-color: color-mix(in srgb, var(--hub-err-fg) 35%, transparent);
+  color: var(--hub-err-fg);
+}

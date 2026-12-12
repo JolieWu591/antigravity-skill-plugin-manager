@@ -1,6 +1,6 @@
 {
   "name": "antigravity-skill-plugin-manager",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "type": "module",
   "description": "Native Antigravity sidebar UI plugin for managing external plugins & skills, rate-limit-free update checks, Recycle-Bin safe updates, and 1-click GitHub installs.",
   "license": "MIT",

@@ -27,7 +27,27 @@
             <button id="btn-open-add" class="btn btn-accent" type="button">+ 添加扩展</button>
           </div>
         </div>
+
+        <div id="budget-panel" class="budget-panel">
+          <div class="budget-head">
+            <div class="budget-label-group">
+              <span class="budget-title">上下文 Skill 预算</span>
+              <span id="budget-level-pill" class="pill pill-neutral">计算中...</span>
+            </div>
+            <span id="budget-meta" class="budget-meta">正在统计已启用插件的上下文占用...</span>
+          </div>
+          <div class="budget-track" aria-hidden="true">
+            <div id="budget-bar-fill" class="budget-fill is-ok" style="width: 0%"></div>
+          </div>
+          <div class="presets-row">
+            <span class="presets-label">场景预设</span>
+            <div id="presets-list" class="presets-list"></div>
+            <button id="btn-open-save-preset" class="btn btn-sm btn-accent" type="button">+ 存为预设</button>
+          </div>
+        </div>
       </header>
+
+      <div id="toggle-toast" class="toggle-toast" hidden></div>
 
       <div id="reload-banner" class="reload-banner" hidden>
         <span>更新 / 安装已完成！请按 <kbd>Ctrl+R</kbd>（或 视图 → 重新加载窗口）刷新 Antigravity 界面使变更生效。</span>
@@ -290,6 +310,32 @@
           <button id="btn-unbind-source" class="btn btn-secondary" type="button" hidden>解除绑定</button>
           <button id="btn-cancel-bind" class="btn btn-secondary" type="button">取消</button>
           <button id="btn-confirm-bind" class="btn btn-primary" type="button">保存并检查更新</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Save Preset Modal -->
+    <div id="preset-modal" class="modal-backdrop" hidden>
+      <div class="modal-card modal-sm" role="dialog" aria-modal="true" aria-labelledby="preset-modal-title">
+        <div class="modal-header">
+          <h2 id="preset-modal-title">保存当前为场景预设</h2>
+          <button id="btn-close-preset" class="btn-link" type="button">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="field-hint">将当前所有「外部插件」的启用/停用状态保存为一键切换方案（不影响官方插件、主题及扩展中心自身）。</p>
+          <label class="field-label" for="preset-name-input">预设名称</label>
+          <input id="preset-name-input" class="text-input" type="text" maxlength="32" placeholder="例如：写作模式 / AI 面试冲刺" />
+          <label class="field-label" for="preset-desc-input">说明（可选）</label>
+          <input id="preset-desc-input" class="text-input" type="text" maxlength="120" placeholder="例如：仅开启相关技能包" />
+          <div class="preview-skills-header">
+            <span>将记录以下外部插件状态</span>
+          </div>
+          <div id="preset-preview-list" class="preview-skills-list"></div>
+          <div id="preset-error" class="inline-error" hidden></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-cancel-preset" class="btn btn-secondary" type="button">取消</button>
+          <button id="btn-confirm-preset" class="btn btn-primary" type="button">保存预设</button>
         </div>
       </div>
     </div>

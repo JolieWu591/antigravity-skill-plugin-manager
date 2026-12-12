@@ -135,7 +135,8 @@ function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
     const hasThemes = fs.existsSync(path.join(fullPath, 'themes'));
     const cfgEntry = configPlugins[dir] || {};
     const installedFrom = cfgEntry.installedFrom || null;
-    const disabled = cfgEntry.enabled === false || manifest.disabled === true;
+    const disabled =
+      typeof cfgEntry.enabled === 'boolean' ? !cfgEntry.enabled : manifest.disabled === true;
 
     const repoUrl =
       extractGitHubRepoUrl(manifest.repository) ||
@@ -245,7 +246,8 @@ function scanStandaloneSkillsOnDisk(
             {
               name: fm.name || entry.name,
               dirName: entry.name,
-              description: fm.description || ''
+              description: fm.description || '',
+              disableModelInvocation: fm['disable-model-invocation'] === 'true'
             }
           ],
           skillCount: 1
@@ -267,7 +269,10 @@ function scanStandaloneSkillsOnDisk(
 }
 
 export function scanInventory(dataDir, opts = {}) {
-  const configJson = safeReadJson(CONFIG_JSON_PATH);
+  const configJson =
+    opts.configJson !== undefined
+      ? opts.configJson
+      : safeReadJson(opts.configPath || CONFIG_JSON_PATH);
   const skillLock = safeReadJson(SKILL_LOCK_PATH);
 
   const diskPlugins = scanPluginsOnDisk(configJson, opts.pluginsDir || PLUGINS_DIR);
@@ -443,16 +448,64 @@ export function scanInventory(dataDir, opts = {}) {
   const updatesAvailable = trackableItems.filter((x) => x.status === 'update-available').length;
   const checkErrors = trackableItems.filter((x) => x.status === 'error').length;
 
+  const plugins = merged.filter((x) => x.kind === 'plugin');
+  const standaloneSkills = merged.filter((x) => x.kind === 'skill');
+  const enabledPlugins = plugins.filter((x) => !x.disabled);
+  const externalPlugins = plugins.filter((x) => x.category === 'external-plugin');
+  const enabledExternalPlugins = externalPlugins.filter((x) => !x.disabled);
+
+  let pluginContextSkills = 0;
+  let pluginCommandSkills = 0;
+  for (const p of enabledPlugins) {
+    for (const s of p.skills || []) {
+      if (s.disableModelInvocation) pluginCommandSkills += 1;
+      else pluginContextSkills += 1;
+    }
+  }
+
+  let standaloneContextSkills = 0;
+  let standaloneCommandSkills = 0;
+  for (const sItem of standaloneSkills) {
+    for (const s of sItem.skills || []) {
+      if (s.disableModelInvocation) standaloneCommandSkills += 1;
+      else standaloneContextSkills += 1;
+    }
+  }
+
+  const activeContextSkills = pluginContextSkills + standaloneContextSkills;
+  const activeCommandSkills = pluginCommandSkills + standaloneCommandSkills;
+  const warnThreshold = 60;
+  const overThreshold = 100;
+  const budgetLevel =
+    activeContextSkills > overThreshold
+      ? 'over'
+      : activeContextSkills > warnThreshold
+        ? 'warn'
+        : 'ok';
+
   return {
     summary: {
       totalCount: merged.length,
-      externalPluginCount: merged.filter((x) => x.category === 'external-plugin').length,
-      standaloneSkillCount: merged.filter((x) => x.category === 'standalone-skill').length,
+      externalPluginCount: externalPlugins.length,
+      standaloneSkillCount: standaloneSkills.length,
       communityAndOfficialCount: merged.filter((x) => x.category === 'community-installer' || x.category === 'official' || x.category === 'self').length,
       externalTotalCount: externalItems.length,
       trackableCount: trackableItems.length,
       updatesAvailable,
-      checkErrors
+      checkErrors,
+      budget: {
+        enabledPluginCount: enabledPlugins.length,
+        totalPluginCount: plugins.length,
+        enabledExternalPluginCount: enabledExternalPlugins.length,
+        externalPluginCount: externalPlugins.length,
+        pluginContextSkills,
+        standaloneContextSkills,
+        activeContextSkills,
+        activeCommandSkills,
+        warnThreshold,
+        overThreshold,
+        budgetLevel
+      }
     },
     lastCheckAllAt: registry.lastCheckAllAt || null,
     items: merged
