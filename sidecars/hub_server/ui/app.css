@@ -829,3 +829,58 @@ body {
 .subplugin-body .skills-drawer {
   margin-top: 8px;
 }
+
+.skill-chip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.skill-src-pill {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--hub-font);
+  font-size: 10px;
+  font-weight: 600;
+  margin-left: 5px;
+  padding: 0 6px;
+  border-radius: 999px;
+  text-decoration: none;
+  vertical-align: middle;
+}
+
+.skill-src-pill.src-ms {
+  background: color-mix(in srgb, var(--hub-primary) 14%, transparent);
+  color: var(--hub-primary);
+}
+
+.skill-src-pill.src-gh {
+  background: var(--hub-card);
+  border: 1px solid var(--hub-border);
+  color: var(--hub-fg);
+}
+
+.skill-src-pill.src-none {
+  background: var(--hub-card);
+  border: 1px dashed var(--hub-border);
+  color: var(--hub-muted);
+}
+
+.skill-chip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-xs {
+  font-size: 11px;
+  padding: 0 2px;
+}
+
+.btn-xs-primary {
+  color: var(--hub-warn-fg);
+  font-weight: 600;
+}

@@ -3,6 +3,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { getRemoteHeadSha, parseGitHubUrl } from './github.mjs';
 import {
+  MODELSCOPE_HOMEPAGE,
+  computeMultiSourceSha,
+  isModelScopeUrl,
+  parseModelScopeInputList,
+  parseModelScopeUrl
+} from './modelscope.mjs';
+import {
   AGENTS_SKILLS_DIR,
   GLOBAL_SKILLS_DIR,
   PLUGINS_DIR,
@@ -51,6 +58,58 @@ function readJsonSafe(filePath) {
 function writeJsonNoBom(filePath, obj) {
   const text = `${JSON.stringify(obj, null, 2)}\n`;
   fs.writeFileSync(filePath, text, 'utf8');
+}
+
+const JUNK_SEGMENTS = new Set(['.git', '__pycache__', '.___pycache__', '.DS_Store']);
+
+export function copyCleanSkillDir(srcDir, dstDir) {
+  const resolvedSrc = path.resolve(srcDir);
+  if (!fs.existsSync(resolvedSrc)) {
+    throw new Error(`源目录不存在: ${srcDir}`);
+  }
+  fs.mkdirSync(dstDir, { recursive: true });
+  let copiedCount = 0;
+  let skippedJunkCount = 0;
+
+  const walk = (curSrc, curDst) => {
+    const entries = fs.readdirSync(curSrc, { withFileTypes: true });
+    for (const entry of entries) {
+      if (JUNK_SEGMENTS.has(entry.name) || entry.name.startsWith('._')) {
+        skippedJunkCount += 1;
+        continue;
+      }
+      const nextSrc = path.join(curSrc, entry.name);
+      const nextDst = path.join(curDst, entry.name);
+      if (entry.isDirectory()) {
+        fs.mkdirSync(nextDst, { recursive: true });
+        walk(nextSrc, nextDst);
+      } else if (entry.isFile()) {
+        fs.mkdirSync(path.dirname(nextDst), { recursive: true });
+        fs.copyFileSync(nextSrc, nextDst);
+        copiedCount += 1;
+      }
+    }
+  };
+
+  walk(resolvedSrc, dstDir);
+  return { copiedCount, skippedJunkCount };
+}
+
+async function cloneGitRepoShallow(gitUrl, destDir, preferredBranch = null) {
+  const gitExe = resolveGitExe();
+  if (preferredBranch) {
+    try {
+      await execFileAsync(gitExe, ['clone', '--depth', '1', '--branch', preferredBranch, gitUrl, destDir], {
+        timeout: 60000
+      });
+      return;
+    } catch {
+      if (fs.existsSync(destDir)) {
+        await moveToRecycleBin(destDir).catch(() => {});
+      }
+    }
+  }
+  await execFileAsync(gitExe, ['clone', '--depth', '1', gitUrl, destDir], { timeout: 60000 });
 }
 
 function sanitizeSlug(name) {
@@ -690,7 +749,17 @@ async function installPluginWithFallback(srcPkgDir, liveDir, onLog = () => {}) {
   }
 }
 
-async function replaceLiveDirectorySafely({ srcPkgDir, liveDir, dataDir, label, isPlugin, onLog }) {
+async function replaceLiveDirectorySafely({
+  srcPkgDir,
+  liveDir,
+  dataDir,
+  label,
+  isPlugin,
+  skipValidate = false,
+  onLog
+}) {
+  const shouldUseAgyInstall =
+    isPlugin && path.resolve(path.dirname(liveDir)) === path.resolve(PLUGINS_DIR);
   if (fs.existsSync(liveDir)) {
     const backupDir = backupExistingDir(liveDir, dataDir, label);
     onLog(`已创建可恢复备份: ${backupDir}`);
@@ -703,21 +772,21 @@ async function replaceLiveDirectorySafely({ srcPkgDir, liveDir, dataDir, label, 
     }
 
     if (recycledWhole) {
-      if (isPlugin) {
+      if (shouldUseAgyInstall) {
         await installPluginWithFallback(srcPkgDir, liveDir, onLog);
       } else {
         fs.cpSync(srcPkgDir, liveDir, { recursive: true });
       }
     } else {
       await syncDirectoryInPlace(srcPkgDir, liveDir, onLog);
-      if (isPlugin) {
+      if (isPlugin && !skipValidate) {
         await runAgyValidate(liveDir, false);
       }
     }
     return;
   }
 
-  if (isPlugin) {
+  if (shouldUseAgyInstall) {
     await installPluginWithFallback(srcPkgDir, liveDir, onLog);
   } else {
     fs.cpSync(srcPkgDir, liveDir, { recursive: true });
@@ -759,8 +828,8 @@ export async function runAgyInstallWithRetry(pkgDir, onLog = () => {}) {
   throw lastErr;
 }
 
-export async function updateItem(dataDir, itemKey, onLog = () => {}) {
-  const inventory = scanInventory(dataDir);
+export async function updateItem(dataDir, itemKey, onLog = () => {}, opts = {}) {
+  const inventory = scanInventory(dataDir, opts.pluginsDir ? { pluginsDir: opts.pluginsDir } : {});
   const item = inventory.items.find((i) => i.key === itemKey);
   if (!item) {
     throw new Error(`未找到扩展: ${itemKey}`);
@@ -771,8 +840,14 @@ export async function updateItem(dataDir, itemKey, onLog = () => {}) {
   if (item.sourceType === 'redskill') {
     return updateRedSkillItem(dataDir, item, onLog);
   }
+  if (item.sourceType === 'multi-source' || (opts.targetSkillDir && item.skillSources?.[opts.targetSkillDir])) {
+    return updateMultiSourcePlugin(dataDir, item, onLog, opts);
+  }
+  if (item.sourceType === 'modelscope' || isModelScopeUrl(item.repoUrl)) {
+    return updateModelScopeItem(dataDir, item, onLog, opts);
+  }
   if (!item.repoUrl) {
-    throw new Error(`该扩展 (${item.displayName}) 尚未绑定 GitHub 上游地址`);
+    throw new Error(`该扩展 (${item.displayName}) 尚未绑定上游地址`);
   }
 
   const parsed = parseGitHubUrl(item.repoUrl);
@@ -899,9 +974,14 @@ export async function updateItem(dataDir, itemKey, onLog = () => {}) {
     }
 
     const targetDir = item.path || path.join(GLOBAL_SKILLS_DIR, item.id);
+    const cleanSkillStage = path.join(stagingBase, 'clean-skill');
+    const cleanStats = copyCleanSkillDir(srcSkillDir, cleanSkillStage);
+    if (cleanStats.skippedJunkCount > 0) {
+      onLog(`已自动过滤 ${cleanStats.skippedJunkCount} 项缓存/元文件`);
+    }
     onLog('[3/5] 备份旧版并安全更新 Skill 目录...');
     await replaceLiveDirectorySafely({
-      srcPkgDir: srcSkillDir,
+      srcPkgDir: cleanSkillStage,
       liveDir: targetDir,
       dataDir,
       label: `skill-${item.id}`,
@@ -1071,8 +1151,11 @@ export async function installFromGitHub(dataDir, payload, onLog = () => {}) {
       const skillName = sanitizeSlug(rel === '.' ? fm.name || parsed.repo : path.basename(srcSkillDir));
       const destDir = path.join(GLOBAL_SKILLS_DIR, skillName);
 
+      const cleanSkillStage = path.join(stagingBase, `clean-${skillName}`);
+      copyCleanSkillDir(srcSkillDir, cleanSkillStage);
+
       await replaceLiveDirectorySafely({
-        srcPkgDir: srcSkillDir,
+        srcPkgDir: cleanSkillStage,
         liveDir: destDir,
         dataDir,
         label: `skill-${skillName}`,
@@ -1712,6 +1795,648 @@ export async function manageRedSkillPack(dataDir, payload = {}, onLog = () => {}
 
     onLog(`插件更新完成：现有 ${finalIds.length} 个 Skill`);
     return { updated: true, key, skillCount: finalIds.length, sha: compositeSha };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
+  }
+}
+
+const SCRIPT_EXTS = new Set(['.py', '.sh', '.js', '.mjs', '.cjs', '.ts', '.ps1', '.bat', '.cmd', '.exe']);
+
+function summarizeSkillDirContents(skillDir) {
+  let fileCount = 0;
+  let junkCount = 0;
+  const scripts = [];
+
+  const walk = (cur, relPrefix = '') => {
+    const entries = fs.readdirSync(cur, { withFileTypes: true });
+    for (const entry of entries) {
+      if (JUNK_SEGMENTS.has(entry.name) || entry.name.startsWith('._')) {
+        junkCount += 1;
+        continue;
+      }
+      const next = path.join(cur, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(next, rel);
+      } else if (entry.isFile()) {
+        fileCount += 1;
+        if (SCRIPT_EXTS.has(path.extname(entry.name).toLowerCase())) {
+          scripts.push(rel);
+        }
+      }
+    }
+  };
+
+  walk(skillDir);
+  return { fileCount, junkCount, scripts };
+}
+
+export async function inspectModelScopeSkills(rawInput, dataDir, onLog = () => {}) {
+  const parsedList = parseModelScopeInputList(rawInput);
+  const gitExe = resolveGitExe();
+  const stagingBase = path.join(tmpdir(), `ext-hub-ms-inspect-${Date.now()}`);
+  fs.mkdirSync(stagingBase, { recursive: true });
+
+  try {
+    const skills = [];
+    for (let idx = 0; idx < parsedList.length; idx += 1) {
+      const parsed = parsedList[idx];
+      const srcDir = path.join(stagingBase, `src-${idx}`);
+      onLog(`正在扫描魔搭 Skill: ${parsed.owner}/${parsed.slug}...`);
+      await cloneGitRepoShallow(parsed.gitUrl, srcDir, null);
+
+      const skillMdPath = path.join(srcDir, 'SKILL.md');
+      if (!fs.existsSync(skillMdPath)) {
+        throw new Error(`魔搭仓库 ${parsed.owner}/${parsed.slug} 根目录未找到 SKILL.md`);
+      }
+
+      const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
+      const { stdout: fullOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', 'HEAD']);
+      const { stdout: branchOut } = await execFileAsync(gitExe, [
+        '-C',
+        srcDir,
+        'rev-parse',
+        '--abbrev-ref',
+        'HEAD'
+      ]);
+
+      const fm = parseFrontmatter(fs.readFileSync(skillMdPath, 'utf8'));
+      const skillSlug = sanitizeSlug(fm.name || parsed.slug);
+      const stats = summarizeSkillDirContents(srcDir);
+
+      skills.push({
+        owner: parsed.owner,
+        slug: parsed.slug,
+        repoUrl: parsed.repoUrl,
+        gitUrl: parsed.gitUrl,
+        branch: branchOut.trim() || 'master',
+        shortSha: shaOut.trim(),
+        fullSha: fullOut.trim(),
+        skillDirName: skillSlug,
+        name: fm.name || skillSlug,
+        displayName: fm.displayName || fm.name || skillSlug,
+        version: fm.version ? String(fm.version) : null,
+        description: fm.description || '',
+        fileCount: stats.fileCount,
+        junkCount: stats.junkCount,
+        scripts: stats.scripts,
+        collision: checkSkillCollision(skillSlug)
+      });
+    }
+
+    const suggestedName =
+      skills.length === 1 ? skills[0].skillDirName : sanitizeSlug(`${skills[0].owner}-skills`);
+
+    return {
+      skills,
+      suggestedName,
+      pluginCollision: fs.existsSync(path.join(PLUGINS_DIR, suggestedName))
+    };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
+  }
+}
+
+export async function installFromModelScope(dataDir, payload = {}, onLog = () => {}) {
+  const rawInput = payload.inputs || payload.identifiers || payload.repoUrl;
+  const parsedList = parseModelScopeInputList(rawInput);
+  const mode = payload.mode === 'skills' ? 'skills' : 'plugin';
+  const gitExe = resolveGitExe();
+  const stagingBase = path.join(tmpdir(), `ext-hub-ms-inst-${Date.now()}`);
+  fs.mkdirSync(stagingBase, { recursive: true });
+
+  try {
+    onLog(`[1/4] 正在从魔搭拉取 ${parsedList.length} 个 Skill...`);
+    const cloned = [];
+    for (let idx = 0; idx < parsedList.length; idx += 1) {
+      const parsed = parsedList[idx];
+      const srcDir = path.join(stagingBase, `src-${idx}`);
+      await cloneGitRepoShallow(parsed.gitUrl, srcDir, null);
+      const skillMdPath = path.join(srcDir, 'SKILL.md');
+      if (!fs.existsSync(skillMdPath)) {
+        throw new Error(`魔搭仓库 ${parsed.owner}/${parsed.slug} 缺少 SKILL.md`);
+      }
+      const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
+      const { stdout: fullOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', 'HEAD']);
+      const { stdout: branchOut } = await execFileAsync(gitExe, [
+        '-C',
+        srcDir,
+        'rev-parse',
+        '--abbrev-ref',
+        'HEAD'
+      ]);
+      const fm = parseFrontmatter(fs.readFileSync(skillMdPath, 'utf8'));
+      const skillDirName = sanitizeSlug(fm.name || parsed.slug);
+      cloned.push({
+        parsed,
+        srcDir,
+        skillDirName,
+        name: fm.name || skillDirName,
+        version: fm.version ? String(fm.version) : null,
+        description: fm.description || '',
+        shortSha: shaOut.trim(),
+        fullSha: fullOut.trim(),
+        branch: branchOut.trim() || 'master'
+      });
+    }
+
+    if (mode === 'skills') {
+      fs.mkdirSync(GLOBAL_SKILLS_DIR, { recursive: true });
+      const installedKeys = [];
+      for (const entry of cloned) {
+        const cleanDir = path.join(stagingBase, `clean-${entry.skillDirName}`);
+        const stats = copyCleanSkillDir(entry.srcDir, cleanDir);
+        if (stats.skippedJunkCount > 0) {
+          onLog(`已清理 ${entry.skillDirName} 内 ${stats.skippedJunkCount} 项缓存/垃圾文件`);
+        }
+        const destDir = path.join(GLOBAL_SKILLS_DIR, entry.skillDirName);
+        await replaceLiveDirectorySafely({
+          srcPkgDir: cleanDir,
+          liveDir: destDir,
+          dataDir,
+          label: `skill-${entry.skillDirName}`,
+          isPlugin: false,
+          onLog
+        });
+        const regKey = `skill:${entry.skillDirName}`;
+        const now = new Date().toISOString();
+        upsertRegistryItem(dataDir, regKey, {
+          kind: 'skill',
+          id: entry.skillDirName,
+          sourceType: 'modelscope',
+          repoUrl: entry.parsed.repoUrl,
+          branch: entry.branch,
+          subpath: '',
+          adapter: 'modelscope-skill',
+          updateMode: 'auto-update',
+          installedVersion: entry.version,
+          installedSha: entry.shortSha,
+          installedAt: now,
+          lastCheckedAt: now,
+          latestVersion: entry.version,
+          latestSha: entry.shortSha,
+          latestFullSha: entry.fullSha,
+          latestSummary: entry.version
+            ? `魔搭 v${entry.version} (@${entry.shortSha})`
+            : `魔搭 @${entry.shortSha}`,
+          latestUrl: entry.parsed.repoUrl,
+          status: 'up-to-date',
+          lastError: null
+        });
+        installedKeys.push(regKey);
+        onLog(`已安装魔搭 Skill: ${entry.skillDirName} (@${entry.shortSha})`);
+      }
+      return { installed: true, keys: installedKeys, mode: 'skills' };
+    }
+
+    const pluginName = sanitizeSlug(
+      payload.pluginName || (cloned.length === 1 ? cloned[0].skillDirName : `${cloned[0].parsed.owner}-skills`)
+    );
+    const pkgDir = path.join(stagingBase, 'pkg', pluginName);
+    fs.mkdirSync(path.join(pkgDir, 'skills'), { recursive: true });
+
+    onLog(`[2/4] 正在组装魔搭插件 ${pluginName}...`);
+    const manifest = {
+      name: pluginName,
+      displayName: String(payload.displayName || pluginName).trim() || pluginName,
+      version: cloned.length === 1 && cloned[0].version ? cloned[0].version : '1.0.0',
+      description:
+        String(payload.description || '').trim() ||
+        (cloned.length === 1
+          ? cloned[0].description || `魔搭 Skill: ${cloned[0].parsed.owner}/${cloned[0].parsed.slug}`
+          : `魔搭合集插件，包含 ${cloned.map((c) => c.skillDirName).join('、')}`),
+      homepage:
+        cloned.length === 1
+          ? cloned[0].parsed.repoUrl
+          : `https://www.modelscope.cn/profile/${cloned[0].parsed.owner}?tab=skill`
+    };
+    if (payload.author && String(payload.author).trim()) {
+      manifest.author = { name: String(payload.author).trim() };
+    }
+    writeJsonNoBom(path.join(pkgDir, 'plugin.json'), manifest);
+
+    const skillSources = {};
+    const now = new Date().toISOString();
+    for (const entry of cloned) {
+      const targetSkillDir = path.join(pkgDir, 'skills', entry.skillDirName);
+      const stats = copyCleanSkillDir(entry.srcDir, targetSkillDir);
+      if (stats.skippedJunkCount > 0) {
+        onLog(`已清理 ${entry.skillDirName} 内 ${stats.skippedJunkCount} 项缓存/垃圾文件`);
+      }
+      skillSources[entry.skillDirName] = {
+        sourceType: 'modelscope',
+        repoUrl: entry.parsed.repoUrl,
+        branch: entry.branch,
+        subpath: '',
+        installedVersion: entry.version,
+        installedSha: entry.shortSha,
+        latestVersion: entry.version,
+        latestSha: entry.shortSha,
+        latestFullSha: entry.fullSha,
+        latestUrl: entry.parsed.repoUrl,
+        status: 'up-to-date',
+        lastCheckedAt: now,
+        lastError: null
+      };
+    }
+
+    onLog('[3/4] 执行 agy plugin validate 校验插件包...');
+    await runAgyValidate(pkgDir, false);
+    onLog('校验通过（0 errors）');
+
+    const liveDir = path.join(PLUGINS_DIR, pluginName);
+    onLog('[4/4] 备份旧版并部署插件...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir,
+      dataDir,
+      label: `plugin-${pluginName}`,
+      isPlugin: true,
+      onLog
+    });
+
+    const regKey = `plugin:${pluginName}`;
+    if (cloned.length === 1) {
+      const single = cloned[0];
+      upsertRegistryItem(dataDir, regKey, {
+        kind: 'plugin',
+        id: pluginName,
+        sourceType: 'modelscope',
+        repoUrl: single.parsed.repoUrl,
+        branch: single.branch,
+        subpath: '',
+        adapter: 'modelscope-plugin',
+        updateMode: 'auto-update',
+        installedVersion: single.version || manifest.version,
+        installedSha: single.shortSha,
+        installedAt: now,
+        lastCheckedAt: now,
+        latestVersion: single.version || manifest.version,
+        latestSha: single.shortSha,
+        latestFullSha: single.fullSha,
+        latestSummary: single.version ? `魔搭 v${single.version} (@${single.shortSha})` : `魔搭 @${single.shortSha}`,
+        latestUrl: single.parsed.repoUrl,
+        status: 'up-to-date',
+        lastError: null
+      });
+    } else {
+      const compositeSha = computeMultiSourceSha(skillSources);
+      const versionLabel = `${cloned.length} skills`;
+      upsertRegistryItem(dataDir, regKey, {
+        kind: 'plugin',
+        id: pluginName,
+        sourceType: 'multi-source',
+        repoUrl: null,
+        adapter: 'multi-source-pack',
+        updateMode: 'auto-update',
+        skillSources,
+        installedVersion: versionLabel,
+        installedSha: compositeSha,
+        installedAt: now,
+        lastCheckedAt: now,
+        latestVersion: versionLabel,
+        latestSha: compositeSha,
+        latestSummary: `混合源（${cloned.length}/${cloned.length} 已绑定 · 均是最新）`,
+        latestUrl: manifest.homepage,
+        status: 'up-to-date',
+        lastError: null
+      });
+    }
+
+    onLog(`魔搭插件安装成功：${manifest.displayName} (${pluginName})`);
+    return { installed: true, key: regKey, mode: 'plugin', skillCount: cloned.length };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
+  }
+}
+
+export async function updateModelScopeItem(dataDir, item, onLog = () => {}, opts = {}) {
+  const parsed = parseModelScopeUrl(item.repoUrl, { allowShorthand: true });
+  const gitExe = resolveGitExe();
+  const safeId = sanitizeSlug(item.id);
+  const stagingBase = path.join(tmpdir(), `ext-hub-ms-upd-${safeId}-${Date.now()}`);
+  const srcDir = path.join(stagingBase, 'src');
+  fs.mkdirSync(stagingBase, { recursive: true });
+
+  try {
+    onLog(`[1/5] 正在从魔搭拉取最新代码 ${parsed.repoUrl} (${item.branch || '自动探测'})...`);
+    await cloneGitRepoShallow(parsed.gitUrl, srcDir, item.branch || null);
+    const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
+    const { stdout: fullOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', 'HEAD']);
+    const { stdout: branchOut } = await execFileAsync(gitExe, [
+      '-C',
+      srcDir,
+      'rev-parse',
+      '--abbrev-ref',
+      'HEAD'
+    ]);
+    const shortSha = shaOut.trim();
+    const fullSha = fullOut.trim();
+    const resolvedBranch = item.branch || branchOut.trim() || 'master';
+
+    onLog('[2/5] 校验上游 SKILL.md 并过滤无关文件...');
+    const srcSkillDir = item.subpath ? path.join(srcDir, ...item.subpath.split('/')) : srcDir;
+    const skillMdPath = path.join(srcSkillDir, 'SKILL.md');
+    if (!fs.existsSync(skillMdPath)) {
+      throw new Error(`魔搭仓库 ${parsed.owner}/${parsed.slug} 下未找到 SKILL.md`);
+    }
+    const fm = parseFrontmatter(fs.readFileSync(skillMdPath, 'utf8'));
+    const newVersion = fm.version ? String(fm.version) : item.installedVersion || null;
+
+    if (item.kind === 'skill') {
+      const cleanStage = path.join(stagingBase, 'clean-skill');
+      const stats = copyCleanSkillDir(srcSkillDir, cleanStage);
+      if (stats.skippedJunkCount > 0) {
+        onLog(`已自动过滤 ${stats.skippedJunkCount} 项缓存/垃圾文件`);
+      }
+
+      const targetDir = item.path || path.join(GLOBAL_SKILLS_DIR, item.id);
+      onLog('[3/5] 备份旧版并安全更新 Skill 目录...');
+      await replaceLiveDirectorySafely({
+        srcPkgDir: cleanStage,
+        liveDir: targetDir,
+        dataDir,
+        label: `skill-${item.id}`,
+        isPlugin: false,
+        onLog
+      });
+      onLog('[4/5] 目录同步完成');
+      onLog('[5/5] 更新本地追踪记录...');
+
+      const now = new Date().toISOString();
+      upsertRegistryItem(dataDir, item.key, {
+        kind: 'skill',
+        id: item.id,
+        sourceType: 'modelscope',
+        repoUrl: parsed.repoUrl,
+        branch: resolvedBranch,
+        subpath: item.subpath || '',
+        adapter: 'modelscope-skill',
+        updateMode: 'auto-update',
+        installedVersion: newVersion,
+        installedSha: shortSha,
+        installedAt: now,
+        lastCheckedAt: now,
+        latestVersion: newVersion,
+        latestSha: shortSha,
+        latestFullSha: fullSha,
+        latestSummary: newVersion ? `魔搭 v${newVersion} (@${shortSha})` : `魔搭 @${shortSha}`,
+        latestUrl: parsed.repoUrl,
+        status: 'up-to-date',
+        lastError: null
+      });
+      onLog(`更新完成：${item.id}${newVersion ? ` v${newVersion}` : ''} (${shortSha})`);
+      return { updated: true, key: item.key, version: newVersion, sha: shortSha };
+    }
+
+    // single-skill ModelScope plugin update
+    const pluginsRoot = opts.pluginsDir || PLUGINS_DIR;
+    const liveDir = path.join(pluginsRoot, item.id);
+    const pkgDir = path.join(stagingBase, 'pkg', item.id);
+    const skillLeaf = sanitizeSlug((item.skills && item.skills[0]?.dirName) || fm.name || item.id);
+    fs.mkdirSync(path.join(pkgDir, 'skills'), { recursive: true });
+
+    const liveManifest = readJsonSafe(path.join(liveDir, 'plugin.json')) || {
+      name: item.id,
+      displayName: item.displayName || item.id,
+      version: newVersion || '1.0.0',
+      description: item.description || fm.description || ''
+    };
+    const nextManifest = {
+      ...liveManifest,
+      version: newVersion || liveManifest.version || '1.0.0'
+    };
+    writeJsonNoBom(path.join(pkgDir, 'plugin.json'), nextManifest);
+    for (const extra of ['assets', 'README.md']) {
+      const p = path.join(liveDir, extra);
+      if (fs.existsSync(p)) {
+        fs.cpSync(p, path.join(pkgDir, extra), { recursive: true });
+      }
+    }
+    copyCleanSkillDir(srcSkillDir, path.join(pkgDir, 'skills', skillLeaf));
+
+    onLog('[3/5] 执行 agy plugin validate 校验...');
+    if (!opts.skipValidate) {
+      await runAgyValidate(pkgDir, false);
+    }
+
+    onLog('[4/5] 备份旧版并安全更新插件目录...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir,
+      dataDir,
+      label: `plugin-${item.id}`,
+      isPlugin: true,
+      onLog
+    });
+
+    onLog('[5/5] 更新本地追踪记录...');
+    const now = new Date().toISOString();
+    upsertRegistryItem(dataDir, item.key, {
+      kind: 'plugin',
+      id: item.id,
+      sourceType: 'modelscope',
+      repoUrl: parsed.repoUrl,
+      branch: resolvedBranch,
+      subpath: item.subpath || '',
+      adapter: 'modelscope-plugin',
+      updateMode: 'auto-update',
+      installedVersion: nextManifest.version,
+      installedSha: shortSha,
+      installedAt: now,
+      lastCheckedAt: now,
+      latestVersion: nextManifest.version,
+      latestSha: shortSha,
+      latestFullSha: fullSha,
+      latestSummary: `魔搭 v${nextManifest.version} (@${shortSha})`,
+      latestUrl: parsed.repoUrl,
+      status: 'up-to-date',
+      lastError: null
+    });
+    onLog(`更新完成：${item.id} v${nextManifest.version} (${shortSha})`);
+    return { updated: true, key: item.key, version: nextManifest.version, sha: shortSha };
+  } finally {
+    if (fs.existsSync(stagingBase)) {
+      await moveToRecycleBin(stagingBase).catch(() => {});
+    }
+  }
+}
+
+export async function updateMultiSourcePlugin(dataDir, item, onLog = () => {}, opts = {}) {
+  const skillSources =
+    item.skillSources && typeof item.skillSources === 'object' ? { ...item.skillSources } : {};
+  const boundDirs = Object.keys(skillSources);
+  if (boundDirs.length === 0) {
+    throw new Error(`插件 ${item.displayName} 尚未绑定任何子 Skill 上游源`);
+  }
+
+  const targetSkillDir = opts.targetSkillDir ? String(opts.targetSkillDir).trim() : null;
+  let targets = [];
+  if (targetSkillDir) {
+    if (!skillSources[targetSkillDir]) {
+      throw new Error(`子 Skill ${targetSkillDir} 尚未绑定上游源`);
+    }
+    targets = [targetSkillDir];
+  } else {
+    const outdated = boundDirs.filter((d) => skillSources[d]?.status === 'update-available');
+    targets = outdated.length > 0 ? outdated : boundDirs;
+  }
+
+  const pluginsRoot = opts.pluginsDir || PLUGINS_DIR;
+  const liveDir = item.path || path.join(pluginsRoot, item.id);
+  if (!fs.existsSync(liveDir)) {
+    throw new Error(`未找到插件目录: ${liveDir}`);
+  }
+
+  const gitExe = resolveGitExe();
+  const safeId = sanitizeSlug(item.id);
+  const stagingBase = path.join(tmpdir(), `ext-hub-msrc-upd-${safeId}-${Date.now()}`);
+  const pkgDir = path.join(stagingBase, 'pkg', item.id);
+  const targetSet = new Set(targets);
+  const resolveGitUrl =
+    opts.resolveGitUrl ||
+    ((entry) =>
+      entry.sourceType === 'modelscope' || isModelScopeUrl(entry.repoUrl)
+        ? parseModelScopeUrl(entry.repoUrl, { allowShorthand: true }).gitUrl
+        : parseGitHubUrl(entry.repoUrl).repoUrl);
+
+  try {
+    onLog(`[1/5] 准备局部更新 ${item.displayName} 中的 ${targets.length} 个 Skill（${targets.join(', ')}）...`);
+    fs.mkdirSync(path.join(pkgDir, 'skills'), { recursive: true });
+
+    // Preserve plugin.json, assets, README, and all non-target skills intact
+    for (const rootEntry of fs.readdirSync(liveDir, { withFileTypes: true })) {
+      if (rootEntry.name === 'skills' || rootEntry.name === '.git') continue;
+      fs.cpSync(path.join(liveDir, rootEntry.name), path.join(pkgDir, rootEntry.name), { recursive: true });
+    }
+    const liveSkillsRoot = path.join(liveDir, 'skills');
+    if (fs.existsSync(liveSkillsRoot)) {
+      for (const sEntry of fs.readdirSync(liveSkillsRoot, { withFileTypes: true })) {
+        if (!sEntry.isDirectory() && !sEntry.isSymbolicLink()) continue;
+        if (targetSet.has(sEntry.name)) continue;
+        fs.cpSync(path.join(liveSkillsRoot, sEntry.name), path.join(pkgDir, 'skills', sEntry.name), {
+          recursive: true
+        });
+      }
+    }
+
+    const nextSources = { ...skillSources };
+    const now = new Date().toISOString();
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const dir = targets[i];
+      const entry = skillSources[dir];
+      const cloneUrl = resolveGitUrl(entry, dir);
+      const srcDir = path.join(stagingBase, `src-${i}`);
+      onLog(`[2/5] (${i + 1}/${targets.length}) 正在拉取 ${dir} <- ${entry.repoUrl}...`);
+      await cloneGitRepoShallow(cloneUrl, srcDir, entry.branch || null);
+
+      const { stdout: shaOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', '--short', 'HEAD']);
+      const { stdout: fullOut } = await execFileAsync(gitExe, ['-C', srcDir, 'rev-parse', 'HEAD']);
+      const { stdout: branchOut } = await execFileAsync(gitExe, [
+        '-C',
+        srcDir,
+        'rev-parse',
+        '--abbrev-ref',
+        'HEAD'
+      ]);
+      const shortSha = shaOut.trim();
+      const fullSha = fullOut.trim();
+      const resolvedBranch = entry.branch || branchOut.trim() || 'main';
+
+      const srcSkillDir = entry.subpath
+        ? path.join(srcDir, ...entry.subpath.split('/'))
+        : fs.existsSync(path.join(srcDir, 'SKILL.md'))
+          ? srcDir
+          : path.join(srcDir, 'skills', dir);
+      const skillMdPath = path.join(srcSkillDir, 'SKILL.md');
+      if (!fs.existsSync(skillMdPath)) {
+        throw new Error(`在 ${entry.repoUrl} 中未找到 ${dir} 的 SKILL.md`);
+      }
+
+      const fm = parseFrontmatter(fs.readFileSync(skillMdPath, 'utf8'));
+      const newVer = fm.version ? String(fm.version) : entry.installedVersion || null;
+      const stats = copyCleanSkillDir(srcSkillDir, path.join(pkgDir, 'skills', dir));
+      if (stats.skippedJunkCount > 0) {
+        onLog(`已过滤 ${dir} 内 ${stats.skippedJunkCount} 项缓存/垃圾文件`);
+      }
+
+      nextSources[dir] = {
+        ...entry,
+        branch: resolvedBranch,
+        installedVersion: newVer,
+        installedSha: shortSha,
+        latestVersion: newVer,
+        latestSha: shortSha,
+        latestFullSha: fullSha,
+        latestUrl: entry.latestUrl || entry.repoUrl,
+        status: 'up-to-date',
+        lastCheckedAt: now,
+        lastError: null
+      };
+      onLog(`已准备 ${dir}${newVer ? ` v${newVer}` : ''} (@${shortSha})`);
+    }
+
+    onLog('[3/5] 执行 agy plugin validate 校验组装后的插件...');
+    if (!opts.skipValidate) {
+      await runAgyValidate(pkgDir, false);
+      onLog('校验通过（0 errors）');
+    }
+
+    onLog('[4/5] 备份旧版并安全替换插件目录...');
+    await replaceLiveDirectorySafely({
+      srcPkgDir: pkgDir,
+      liveDir,
+      dataDir,
+      label: `plugin-${item.id}`,
+      isPlugin: true,
+      skipValidate: Boolean(opts.skipValidate),
+      onLog
+    });
+
+    onLog('[5/5] 写入混合源追踪记录...');
+    const totalDiskSkills = fs.existsSync(path.join(liveDir, 'skills'))
+      ? fs.readdirSync(path.join(liveDir, 'skills'), { withFileTypes: true }).filter((e) => e.isDirectory()).length
+      : Object.keys(nextSources).length;
+    const compositeSha = computeMultiSourceSha(nextSources);
+    const versionLabel = `${totalDiskSkills} skills`;
+    const remainingOutdated = Object.entries(nextSources).filter(([, v]) => v.status === 'update-available');
+    const overallStatus = remainingOutdated.length > 0 ? 'update-available' : 'up-to-date';
+    const latestSummary =
+      remainingOutdated.length > 0
+        ? `${remainingOutdated.length} 项可更新: ${remainingOutdated
+            .map(([d, v]) => `${d} ${v.installedSha || '?'}→${v.latestSha || '?'}`)
+            .join(', ')}`
+        : `混合源（${Object.keys(nextSources).length}/${totalDiskSkills} 已绑定 · 均是最新）`;
+
+    upsertRegistryItem(dataDir, item.key, {
+      kind: 'plugin',
+      id: item.id,
+      sourceType: 'multi-source',
+      repoUrl: null,
+      adapter: 'multi-source-pack',
+      updateMode: 'auto-update',
+      skillSources: nextSources,
+      installedVersion: versionLabel,
+      installedSha: compositeSha,
+      installedAt: now,
+      lastCheckedAt: now,
+      latestVersion: versionLabel,
+      latestSha: compositeSha,
+      latestSummary,
+      latestUrl: null,
+      status: overallStatus,
+      lastError: null
+    });
+
+    onLog(`局部更新完成：已同步 ${targets.join(', ')}（其余文件完整保留）`);
+    return { updated: true, key: item.key, updatedSkills: targets, sha: compositeSha };
   } finally {
     if (fs.existsSync(stagingBase)) {
       await moveToRecycleBin(stagingBase).catch(() => {});

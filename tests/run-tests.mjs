@@ -14,6 +14,13 @@ const SERVER_DIR = path.join(REPO_ROOT, 'sidecars', 'hub_server');
 const { parseFrontmatter, scanInventory } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'scanner.mjs')));
 const { parseGitHubUrl } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'github.mjs')));
 const {
+  computeMultiSourceSha,
+  isModelScopeUrl,
+  parseModelScopeInputList,
+  parseModelScopeUrl
+} = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'modelscope.mjs')));
+const { execFileAsync, resolveGitExe } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'paths.mjs')));
+const {
   auditZipEntries,
   computeCompositeSha,
   ensureSkillFrontmatter,
@@ -23,7 +30,9 @@ const { loadRegistry, upsertRegistryItem } = await import(pathToUrl(path.join(SE
 const {
   assembleNativePluginFromClaudeMarketplace,
   convertClaudeCommandToSkillMd,
-  discoverClaudeMarketplace
+  copyCleanSkillDir,
+  discoverClaudeMarketplace,
+  updateMultiSourcePlugin
 } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'installer.mjs')));
 const { moveToRecycleBin } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'recycle.mjs')));
 const { getPluginStatus, installPlugin, RUNTIME_ENTRIES, uninstallPlugin } = await import(
@@ -221,7 +230,7 @@ test('6. install.mjs deploys pure runtime entries and cleanly uninstalls to Recy
   try {
     const res = await installPlugin({ targetDir, skipValidate: true });
     assert.equal(res.ok, true);
-    assert.equal(res.version, '1.2.0');
+    assert.equal(res.version, '1.3.0');
 
     const deployedEntries = fs.readdirSync(targetDir).sort();
     assert.deepEqual(deployedEntries, [...RUNTIME_ENTRIES].sort());
@@ -549,5 +558,335 @@ test('13. scanInventory preserves marketplacePlugins and annotates skills with s
     assert.equal(pm.skills.find((s) => s.name === 'discover').entryKind, 'command');
   } finally {
     await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('14. parseModelScopeUrl and parseModelScopeInputList normalize URLs and reject unsafe inputs', () => {
+  assert.equal(isModelScopeUrl('https://www.modelscope.cn/skills/example-owner/demo-skill'), true);
+  assert.equal(isModelScopeUrl('https://www.modelscope.cn/profile/example-owner?tab=skill'), false);
+
+  const p1 = parseModelScopeUrl('https://www.modelscope.cn/skills/example-owner/demo-skill/files');
+  assert.equal(p1.owner, 'example-owner');
+  assert.equal(p1.slug, 'demo-skill');
+  assert.equal(p1.repoUrl, 'https://www.modelscope.cn/skills/example-owner/demo-skill');
+  assert.equal(p1.gitUrl, 'https://www.modelscope.cn/skills/example-owner/demo-skill.git');
+
+  const p2 = parseModelScopeUrl('https://modelscope.cn/skills/example-owner/demo-skill.git');
+  assert.equal(p2.repoUrl, 'https://www.modelscope.cn/skills/example-owner/demo-skill');
+
+  const list = parseModelScopeInputList(
+    '@example-owner/alpha-skill, https://www.modelscope.cn/skills/example-owner/beta-skill\nexample-owner/alpha-skill'
+  );
+  assert.equal(list.length, 2);
+  assert.equal(list[0].slug, 'alpha-skill');
+  assert.equal(list[1].slug, 'beta-skill');
+
+  assert.throws(() => parseModelScopeUrl('https://www.modelscope.cn/profile/example-owner'));
+  assert.throws(() => parseModelScopeUrl('https://www.modelscope.cn/skills/example-owner/../secret'));
+  assert.throws(() => parseModelScopeUrl('https://www.modelscope.cn/skills/example-owner/demo;calc'));
+});
+
+test('15. copyCleanSkillDir strips .git, AppleDouble ._*, and __pycache__ junk while preserving valid files', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-clean-'));
+  const src = path.join(tmpRoot, 'src');
+  const dst = path.join(tmpRoot, 'dst');
+  try {
+    fs.mkdirSync(path.join(src, '.git', 'objects'), { recursive: true });
+    fs.mkdirSync(path.join(src, 'scripts', '.___pycache__'), { recursive: true });
+    fs.mkdirSync(path.join(src, 'references'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'SKILL.md'), '---\nname: clean-demo\ndescription: demo\n---\n', 'utf8');
+    fs.writeFileSync(path.join(src, '._SKILL.md'), 'junk', 'utf8');
+    fs.writeFileSync(path.join(src, '.DS_Store'), 'junk', 'utf8');
+    fs.writeFileSync(path.join(src, '.git', 'HEAD'), 'ref: refs/heads/master', 'utf8');
+    fs.writeFileSync(path.join(src, 'scripts', 'validate.py'), 'print("ok")', 'utf8');
+    fs.writeFileSync(path.join(src, 'scripts', '._validate.py'), 'junk', 'utf8');
+    fs.writeFileSync(path.join(src, 'references', 'guide.md'), '# Guide', 'utf8');
+
+    const stats = copyCleanSkillDir(src, dst);
+    assert.equal(stats.copiedCount, 3);
+    assert.ok(stats.skippedJunkCount >= 4);
+    assert.equal(fs.existsSync(path.join(dst, 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'scripts', 'validate.py')), true);
+    assert.equal(fs.existsSync(path.join(dst, 'references', 'guide.md')), true);
+    assert.equal(fs.existsSync(path.join(dst, '.git')), false);
+    assert.equal(fs.existsSync(path.join(dst, '._SKILL.md')), false);
+    assert.equal(fs.existsSync(path.join(dst, '.DS_Store')), false);
+    assert.equal(fs.existsSync(path.join(dst, 'scripts', '._validate.py')), false);
+    assert.equal(fs.existsSync(path.join(dst, 'scripts', '.___pycache__')), false);
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('16. scanInventory recognizes modelscope single skill and multi-source plugin metadata', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-ms-scan-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const pluginsDir = path.join(tmpRoot, 'plugins');
+  const globalSkillsDir = path.join(tmpRoot, 'skills');
+  const agentsSkillsDir = path.join(tmpRoot, 'agents-skills');
+  const pluginDir = path.join(pluginsDir, 'mixed-coaches');
+  const msSkillDir = path.join(globalSkillsDir, 'ms-auditor');
+
+  try {
+    fs.mkdirSync(path.join(pluginDir, 'skills', 'coach-a'), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, 'skills', 'coach-b'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginDir, 'plugin.json'),
+      JSON.stringify({
+        name: 'mixed-coaches',
+        displayName: 'Mixed Coaches',
+        version: '1.0.0',
+        homepage: 'https://www.modelscope.cn/profile/example-owner?tab=skill'
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, 'skills', 'coach-a', 'SKILL.md'),
+      '---\nname: coach-a\ndescription: ModelScope coach\nversion: 1.5\n---\n# A\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, 'skills', 'coach-b', 'SKILL.md'),
+      '---\nname: coach-b\ndescription: GitHub coach\nversion: 1.6.0\n---\n# B\n',
+      'utf8'
+    );
+
+    fs.mkdirSync(msSkillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(msSkillDir, 'SKILL.md'),
+      '---\nname: ms-auditor\ndescription: Auditor\nversion: 1.0.0\n---\n# Auditor\n',
+      'utf8'
+    );
+
+    const skillSources = {
+      'coach-a': {
+        sourceType: 'modelscope',
+        repoUrl: 'https://www.modelscope.cn/skills/example-owner/coach-a',
+        branch: 'master',
+        installedVersion: '1.5',
+        installedSha: 'aaaa111',
+        latestVersion: '1.5',
+        latestSha: 'aaaa111',
+        status: 'up-to-date'
+      },
+      'coach-b': {
+        sourceType: 'github',
+        repoUrl: 'https://github.com/example-owner/coach-b',
+        branch: 'main',
+        installedVersion: '1.6.0',
+        installedSha: 'bbbb222',
+        latestVersion: '1.7.0',
+        latestSha: 'cccc333',
+        status: 'update-available'
+      }
+    };
+    const composite = computeMultiSourceSha(skillSources);
+    assert.equal(composite.length, 7);
+
+    upsertRegistryItem(dataDir, 'plugin:mixed-coaches', {
+      kind: 'plugin',
+      id: 'mixed-coaches',
+      sourceType: 'multi-source',
+      adapter: 'multi-source-pack',
+      updateMode: 'auto-update',
+      skillSources,
+      installedSha: composite,
+      latestSha: composite,
+      status: 'update-available'
+    });
+    upsertRegistryItem(dataDir, 'skill:ms-auditor', {
+      kind: 'skill',
+      id: 'ms-auditor',
+      sourceType: 'modelscope',
+      repoUrl: 'https://www.modelscope.cn/skills/example-owner/ms-auditor',
+      branch: 'master',
+      adapter: 'modelscope-skill',
+      updateMode: 'auto-update',
+      installedSha: 'dddd444',
+      latestSha: 'dddd444',
+      status: 'up-to-date'
+    });
+
+    const inv = scanInventory(dataDir, { pluginsDir, globalSkillsDir, agentsSkillsDir });
+    const plug = inv.items.find((x) => x.key === 'plugin:mixed-coaches');
+    const skill = inv.items.find((x) => x.key === 'skill:ms-auditor');
+
+    assert.ok(plug);
+    assert.equal(plug.sourceType, 'multi-source');
+    assert.equal(plug.repoUrl, null);
+    assert.equal(plug.updateMode, 'auto-update');
+    assert.equal(plug.skills.find((s) => s.dirName === 'coach-a').skillSource.sourceType, 'modelscope');
+    assert.equal(plug.skills.find((s) => s.dirName === 'coach-b').updateStatus, 'update-available');
+
+    assert.ok(skill);
+    assert.equal(skill.sourceType, 'modelscope');
+    assert.equal(skill.installedVersion, '1.0.0');
+    assert.equal(inv.summary.trackableCount >= 2, true);
+    assert.equal(inv.summary.updatesAvailable >= 1, true);
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('17. updateMultiSourcePlugin updates only targeted skill while preserving sibling skills and manifest', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-msrc-upd-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const pluginsDir = path.join(tmpRoot, 'plugins');
+  const pluginDir = path.join(pluginsDir, 'dual-pack');
+  const upstreamMs = path.join(tmpRoot, 'upstream-ms');
+  const gitExe = resolveGitExe();
+
+  try {
+    // Create local upstream git repo with updated SKILL.md and an AppleDouble junk file
+    fs.mkdirSync(upstreamMs, { recursive: true });
+    fs.writeFileSync(
+      path.join(upstreamMs, 'SKILL.md'),
+      '---\nname: coach-a\ndescription: Updated ModelScope coach\nversion: 1.6\n---\n# Updated\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(upstreamMs, '._SKILL.md'), 'apple-double-junk', 'utf8');
+    await execFileAsync(gitExe, ['-C', upstreamMs, 'init', '-b', 'master']);
+    await execFileAsync(gitExe, ['-C', upstreamMs, 'add', '.']);
+    await execFileAsync(gitExe, [
+      '-C',
+      upstreamMs,
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-m',
+      'bump v1.6'
+    ]);
+    const { stdout: msShaOut } = await execFileAsync(gitExe, ['-C', upstreamMs, 'rev-parse', '--short', 'HEAD']);
+    const latestMsSha = msShaOut.trim();
+
+    // Prepare live dual-pack plugin with coach-a (to update) and coach-b (untouched sibling)
+    fs.mkdirSync(path.join(pluginDir, 'skills', 'coach-a'), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, 'skills', 'coach-b'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginDir, 'plugin.json'),
+      JSON.stringify({ name: 'dual-pack', displayName: 'Dual Pack', version: '1.0.0' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, 'skills', 'coach-a', 'SKILL.md'),
+      '---\nname: coach-a\ndescription: Old\nversion: 1.5\n---\n# Old\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, 'skills', 'coach-b', 'SKILL.md'),
+      '---\nname: coach-b\ndescription: Sibling stays intact\nversion: 2.0\n---\n# Sibling\n',
+      'utf8'
+    );
+
+    const skillSources = {
+      'coach-a': {
+        sourceType: 'modelscope',
+        repoUrl: 'https://www.modelscope.cn/skills/example-owner/coach-a',
+        branch: 'master',
+        installedVersion: '1.5',
+        installedSha: '0000000',
+        latestVersion: '1.6',
+        latestSha: latestMsSha,
+        status: 'update-available'
+      },
+      'coach-b': {
+        sourceType: 'github',
+        repoUrl: 'https://github.com/example-owner/coach-b',
+        branch: 'main',
+        installedVersion: '2.0',
+        installedSha: '1111111',
+        latestVersion: '2.0',
+        latestSha: '1111111',
+        status: 'up-to-date'
+      }
+    };
+    upsertRegistryItem(dataDir, 'plugin:dual-pack', {
+      kind: 'plugin',
+      id: 'dual-pack',
+      sourceType: 'multi-source',
+      adapter: 'multi-source-pack',
+      updateMode: 'auto-update',
+      skillSources,
+      status: 'update-available'
+    });
+
+    const invBefore = scanInventory(dataDir, {
+      pluginsDir,
+      globalSkillsDir: path.join(tmpRoot, 'g'),
+      agentsSkillsDir: path.join(tmpRoot, 'a')
+    });
+    const item = invBefore.items.find((x) => x.key === 'plugin:dual-pack');
+    const res = await updateMultiSourcePlugin(dataDir, item, () => {}, {
+      pluginsDir,
+      skipValidate: true,
+      targetSkillDir: 'coach-a',
+      resolveGitUrl: () => upstreamMs
+    });
+
+    assert.equal(res.updated, true);
+    assert.deepEqual(res.updatedSkills, ['coach-a']);
+    assert.equal(fs.existsSync(path.join(pluginDir, 'skills', 'coach-a', '._SKILL.md')), false);
+    assert.ok(fs.readFileSync(path.join(pluginDir, 'skills', 'coach-a', 'SKILL.md'), 'utf8').includes('version: 1.6'));
+    assert.ok(
+      fs.readFileSync(path.join(pluginDir, 'skills', 'coach-b', 'SKILL.md'), 'utf8').includes('Sibling stays intact')
+    );
+
+    const regAfter = loadRegistry(dataDir).items['plugin:dual-pack'];
+    assert.equal(regAfter.status, 'up-to-date');
+    assert.equal(regAfter.skillSources['coach-a'].installedVersion, '1.6');
+    assert.equal(regAfter.skillSources['coach-a'].installedSha, latestMsSha);
+    assert.equal(regAfter.skillSources['coach-b'].installedSha, '1111111');
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('18. standalone HTTP server exposes ModelScope tab and validates new endpoints', async () => {
+  const tmpDataDir = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-srv-ms-'));
+  const serverPath = path.join(SERVER_DIR, 'server.mjs');
+  const child = spawn(
+    process.execPath,
+    [serverPath, '--standalone', '--port', '0', '--data-dir', tmpDataDir],
+    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+  );
+
+  try {
+    const baseUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for standalone server')), 10000);
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString();
+        const m = buf.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      child.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Server exited early (${code}): ${buf}`));
+      });
+    });
+
+    const html = await (await fetch(`${baseUrl}/global`)).text();
+    assert.ok(html.includes('data-source-tab="modelscope"'));
+    assert.ok(html.includes('支持 GitHub / 魔搭 ModelScope'));
+
+    const health = await (await fetch(`${baseUrl}/api/health`)).json();
+    assert.equal(health.version, '1.3.0');
+
+    const badInspect = await fetch(`${baseUrl}/api/modelscope/inspect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ inputs: 'https://www.modelscope.cn/profile/example-owner' })
+    });
+    assert.equal(badInspect.status, 500);
+    const badJson = await badInspect.json();
+    assert.ok(badJson.error);
+  } finally {
+    child.kill();
+    await recycleIfWindows(tmpDataDir);
   }
 });

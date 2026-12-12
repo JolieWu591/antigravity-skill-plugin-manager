@@ -5,21 +5,30 @@ import { fileURLToPath } from 'node:url';
 import { checkItemUpdate, parseGitHubUrl } from './lib/github.mjs';
 import {
   inspectGitHubRepo,
+  inspectModelScopeSkills,
   inspectRedSkillIds,
   installFromGitHub,
+  installFromModelScope,
   installFromRedSkill,
   manageRedSkillPack,
   updateItem
 } from './lib/installer.mjs';
+import {
+  checkModelScopeUpdate,
+  checkMultiSourcePluginUpdate,
+  computeMultiSourceSha,
+  isModelScopeUrl,
+  parseModelScopeUrl
+} from './lib/modelscope.mjs';
 import { resolveDataDir } from './lib/paths.mjs';
 import { checkRedSkillItemUpdate, searchRedSkills } from './lib/redskill.mjs';
 import { loadRegistry, saveRegistry, upsertRegistryItem } from './lib/registry.mjs';
-import { scanInventory } from './lib/scanner.mjs';
+import { parseFrontmatter, scanInventory } from './lib/scanner.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.join(__dirname, 'ui');
 const ASSETS_LOGO = path.resolve(__dirname, '../../assets/logo.svg');
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 function parseFlagValue(argv, flagName) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -115,9 +124,11 @@ async function runWithConcurrency(items, limit, fn) {
 async function handleCheck(data = {}) {
   const inventory = scanInventory(dataDir);
   const targetKey = data?.key ? String(data.key) : null;
+  const targetSkillDir = data?.skillDir ? String(data.skillDir).trim() : null;
   const isTrackable = (i) =>
     (Boolean(i.repoUrl) ||
-      (i.sourceType === 'redskill' && i.redskillSkills && Object.keys(i.redskillSkills).length > 0)) &&
+      (i.sourceType === 'redskill' && i.redskillSkills && Object.keys(i.redskillSkills).length > 0) ||
+      Boolean(i.skillSources && Object.keys(i.skillSources).length > 0)) &&
     i.category !== 'official' &&
     i.category !== 'self';
   const targets = targetKey
@@ -131,20 +142,31 @@ async function handleCheck(data = {}) {
   const reg = loadRegistry(dataDir);
   await runWithConcurrency(targets, 4, async (item) => {
     const existing = reg.items[item.key] || {};
-    const checkRes =
-      item.sourceType === 'redskill'
-        ? await checkRedSkillItemUpdate(item, existing)
-        : await checkItemUpdate(item, existing);
+    let checkRes;
+    if (item.sourceType === 'redskill') {
+      checkRes = await checkRedSkillItemUpdate(item, existing);
+    } else if (item.sourceType === 'multi-source') {
+      checkRes = await checkMultiSourcePluginUpdate(item, existing, { targetSkillDir });
+    } else if (item.sourceType === 'modelscope' || isModelScopeUrl(item.repoUrl)) {
+      checkRes = await checkModelScopeUpdate(item, existing);
+    } else {
+      checkRes = await checkItemUpdate(item, existing);
+    }
     reg.items[item.key] = {
       ...existing,
       key: item.key,
       kind: item.kind,
       id: item.id,
-      sourceType: checkRes.sourceType || existing.sourceType || item.sourceType || (item.repoUrl ? 'github' : null),
-      repoUrl: checkRes.repoUrl !== undefined ? checkRes.repoUrl : existing.repoUrl || item.repoUrl || null,
+      sourceType:
+        checkRes.sourceType ||
+        existing.sourceType ||
+        item.sourceType ||
+        (item.repoUrl ? (isModelScopeUrl(item.repoUrl) ? 'modelscope' : 'github') : null),
+      repoUrl: checkRes.repoUrl !== undefined ? checkRes.repoUrl : existing.repoUrl ?? item.repoUrl ?? null,
       branch: checkRes.branch || existing.branch || item.branch || 'main',
       subpath: checkRes.subpath ?? existing.subpath ?? item.subpath ?? '',
       redskillSkills: checkRes.redskillSkills ?? existing.redskillSkills ?? item.redskillSkills ?? null,
+      skillSources: checkRes.skillSources ?? existing.skillSources ?? item.skillSources ?? null,
       marketplacePlugins: existing.marketplacePlugins ?? item.marketplacePlugins ?? null,
       adapter: checkRes.adapter || existing.adapter || item.adapter,
       updateMode: existing.updateMode || item.updateMode,
@@ -156,7 +178,7 @@ async function handleCheck(data = {}) {
       latestFullSha: checkRes.latestFullSha ?? existing.latestFullSha ?? null,
       latestDate: checkRes.latestDate ?? existing.latestDate ?? null,
       latestSummary: checkRes.latestSummary ?? existing.latestSummary ?? null,
-      latestUrl: checkRes.latestUrl ?? existing.latestUrl ?? item.repoUrl ?? null,
+      latestUrl: checkRes.latestUrl !== undefined ? checkRes.latestUrl : existing.latestUrl ?? item.repoUrl ?? null,
       status: checkRes.status,
       lastError: checkRes.lastError || null
     };
@@ -169,18 +191,190 @@ async function handleCheck(data = {}) {
   return scanInventory(dataDir);
 }
 
+function readLocalSkillFrontmatter(skillDirPath) {
+  try {
+    const md = path.join(skillDirPath, 'SKILL.md');
+    if (fs.existsSync(md)) {
+      return parseFrontmatter(fs.readFileSync(md, 'utf8'));
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
 async function handleBindSource(data = {}) {
   const key = String(data.key || '').trim();
-  const rawUrl = String(data.repoUrl || '').trim();
-  if (!key || !rawUrl) {
-    throw new Error('key 与 repoUrl 不能为空');
+  const skillDir = data.skillDir ? String(data.skillDir).trim() : null;
+  if (!key) {
+    throw new Error('key 不能为空');
   }
   const inventory = scanInventory(dataDir);
   const item = inventory.items.find((i) => i.key === key);
   if (!item) {
     throw new Error(`未找到扩展: ${key}`);
   }
-  const parsed = parseGitHubUrl(rawUrl);
+
+  if (data.unbind === true) {
+    const reg = loadRegistry(dataDir);
+    const existing = reg.items[key] || {};
+    if (skillDir) {
+      const nextSources = { ...(existing.skillSources || item.skillSources || {}) };
+      delete nextSources[skillDir];
+      if (Object.keys(nextSources).length === 0) {
+        reg.items[key] = {
+          ...existing,
+          key,
+          kind: item.kind,
+          id: item.id,
+          sourceType: null,
+          repoUrl: null,
+          skillSources: null,
+          adapter: item.kind === 'plugin' ? 'native-plugin' : 'single-skill',
+          updateMode: 'untracked',
+          installedSha: null,
+          latestVersion: null,
+          latestSha: null,
+          latestFullSha: null,
+          latestSummary: null,
+          latestUrl: null,
+          status: 'untracked',
+          lastError: null
+        };
+      } else {
+        const compositeSha = computeMultiSourceSha(nextSources);
+        const totalDiskSkills = (item.skills || []).length || Object.keys(nextSources).length;
+        const outdated = Object.values(nextSources).filter((v) => v.status === 'update-available');
+        const errored = Object.values(nextSources).filter((v) => v.status === 'error');
+        const status =
+          outdated.length > 0 ? 'update-available' : errored.length > 0 ? 'error' : 'up-to-date';
+        reg.items[key] = {
+          ...existing,
+          key,
+          kind: item.kind,
+          id: item.id,
+          sourceType: 'multi-source',
+          repoUrl: null,
+          adapter: 'multi-source-pack',
+          updateMode: 'auto-update',
+          skillSources: nextSources,
+          installedVersion: `${totalDiskSkills} skills`,
+          installedSha: compositeSha,
+          latestVersion: `${totalDiskSkills} skills`,
+          latestSha: compositeSha,
+          latestSummary: `混合源（${Object.keys(nextSources).length}/${totalDiskSkills} 已绑定）`,
+          status,
+          lastError: null
+        };
+      }
+    } else {
+      reg.items[key] = {
+        ...existing,
+        key,
+        kind: item.kind,
+        id: item.id,
+        sourceType: null,
+        repoUrl: null,
+        subpath: '',
+        skillSources: null,
+        adapter: item.kind === 'plugin' ? 'native-plugin' : 'single-skill',
+        updateMode: 'untracked',
+        installedSha: null,
+        latestVersion: null,
+        latestSha: null,
+        latestFullSha: null,
+        latestSummary: null,
+        latestUrl: null,
+        status: 'untracked',
+        lastError: null
+      };
+    }
+    saveRegistry(dataDir, reg);
+    return scanInventory(dataDir);
+  }
+
+  const rawUrl = String(data.repoUrl || '').trim();
+  if (!rawUrl) {
+    throw new Error('repoUrl 不能为空');
+  }
+
+  const useModelScope = data.sourceType === 'modelscope' || isModelScopeUrl(rawUrl);
+  const parsed = useModelScope ? parseModelScopeUrl(rawUrl, { allowShorthand: true }) : parseGitHubUrl(rawUrl);
+
+  if (skillDir) {
+    if (item.kind !== 'plugin') {
+      throw new Error('仅 Plugin 类型支持按子 Skill 分别绑定上游源');
+    }
+    const diskSkill = (item.skills || []).find((s) => s.dirName === skillDir || s.name === skillDir);
+    if (!diskSkill) {
+      throw new Error(`插件 ${item.displayName} 中未找到子 Skill: ${skillDir}`);
+    }
+    const targetDirName = diskSkill.dirName || skillDir;
+    const reg = loadRegistry(dataDir);
+    const existing = reg.items[key] || {};
+    const prevSources =
+      existing.skillSources && typeof existing.skillSources === 'object' ? { ...existing.skillSources } : {};
+    const prevEntry = prevSources[targetDirName] || {};
+    const fm = readLocalSkillFrontmatter(path.join(item.path, 'skills', targetDirName));
+    const installedVersion = data.installedVersion
+      ? String(data.installedVersion).trim()
+      : prevEntry.installedVersion || fm.version || diskSkill.version || null;
+    const installedSha = data.installedSha
+      ? String(data.installedSha).trim()
+      : prevEntry.installedSha || null;
+
+    prevSources[targetDirName] = {
+      sourceType: useModelScope ? 'modelscope' : 'github',
+      repoUrl: parsed.repoUrl,
+      branch: data.branch ? String(data.branch).trim() : parsed.branch || null,
+      subpath: data.subpath !== undefined ? String(data.subpath).trim() : parsed.subpath || '',
+      installedVersion,
+      installedSha,
+      latestVersion: null,
+      latestSha: null,
+      latestUrl: parsed.repoUrl,
+      status: 'unknown',
+      lastError: null
+    };
+
+    upsertRegistryItem(dataDir, key, {
+      kind: 'plugin',
+      id: item.id,
+      sourceType: 'multi-source',
+      repoUrl: null,
+      adapter: 'multi-source-pack',
+      updateMode: 'auto-update',
+      skillSources: prevSources,
+      installedVersion: `${item.skillCount || Object.keys(prevSources).length} skills`
+    });
+
+    return handleCheck({ key, skillDir: targetDirName });
+  }
+
+  const localFm = item.kind === 'skill' && item.path ? readLocalSkillFrontmatter(item.path) : {};
+  const installedVersion = data.installedVersion
+    ? String(data.installedVersion).trim()
+    : item.installedVersion || localFm.version || null;
+  const installedSha = data.installedSha ? String(data.installedSha).trim() : item.installedSha || null;
+
+  if (useModelScope) {
+    const adapter = data.adapter || (item.kind === 'skill' ? 'modelscope-skill' : 'modelscope-plugin');
+    upsertRegistryItem(dataDir, key, {
+      kind: item.kind,
+      id: item.id,
+      sourceType: 'modelscope',
+      repoUrl: parsed.repoUrl,
+      branch: data.branch ? String(data.branch).trim() : '',
+      subpath: data.subpath !== undefined ? String(data.subpath).trim() : '',
+      skillSources: null,
+      adapter,
+      updateMode: 'auto-update',
+      ...(installedVersion ? { installedVersion } : {}),
+      ...(installedSha ? { installedSha } : {})
+    });
+    return handleCheck({ key });
+  }
+
   const adapter =
     data.adapter ||
     (item.kind === 'skill' ? 'single-skill' : item.category === 'community-installer' ? 'external-release' : 'native-plugin');
@@ -189,11 +383,15 @@ async function handleBindSource(data = {}) {
   upsertRegistryItem(dataDir, key, {
     kind: item.kind,
     id: item.id,
+    sourceType: 'github',
     repoUrl: parsed.repoUrl,
     branch: data.branch || parsed.branch || 'main',
     subpath: data.subpath !== undefined ? String(data.subpath) : parsed.subpath || '',
+    skillSources: null,
     adapter,
-    updateMode
+    updateMode,
+    ...(installedVersion ? { installedVersion } : {}),
+    ...(installedSha ? { installedSha } : {})
   });
 
   return handleCheck({ key });
@@ -201,11 +399,13 @@ async function handleBindSource(data = {}) {
 
 function handleStartUpdate(data = {}) {
   const key = String(data.key || '').trim();
+  const skillDir = data.skillDir ? String(data.skillDir).trim() : null;
   if (!key) {
     throw new Error('缺少参数 key');
   }
-  const job = createJob(`更新 ${key}`, async (onLog) => {
-    return updateItem(dataDir, key, onLog);
+  const jobTitle = skillDir ? `更新 ${key} (${skillDir})` : `更新 ${key}`;
+  const job = createJob(jobTitle, async (onLog) => {
+    return updateItem(dataDir, key, onLog, { targetSkillDir: skillDir });
   });
   return { jobId: job.id };
 }
@@ -245,6 +445,17 @@ function handleStartInstallRedSkill(data = {}) {
   }
   const job = createJob(`安装 RedSkill ${data.pluginName || ''}`.trim(), async (onLog) => {
     return installFromRedSkill(dataDir, data, onLog);
+  });
+  return { jobId: job.id };
+}
+
+function handleStartInstallModelScope(data = {}) {
+  const raw = data?.inputs || data?.identifiers || data?.repoUrl;
+  if (!raw) {
+    throw new Error('缺少参数 inputs');
+  }
+  const job = createJob(`安装魔搭 ${data.pluginName || ''}`.trim(), async (onLog) => {
+    return installFromModelScope(dataDir, data, onLog);
   });
   return { jobId: job.id };
 }
@@ -296,12 +507,14 @@ if (!isStandalone && hasSidecarSdkEnv) {
   sidecarApp.api('/api/redskill/inspect', (data) => inspectRedSkillIds(data?.identifiers), 'POST');
   sidecarApp.api('/api/redskill/install', (data) => handleStartInstallRedSkill(data), 'POST');
   sidecarApp.api('/api/redskill/manage', (data) => handleStartManageRedSkill(data), 'POST');
+  sidecarApp.api('/api/modelscope/inspect', (data) => inspectModelScopeSkills(data?.inputs || data?.url, dataDir), 'POST');
+  sidecarApp.api('/api/modelscope/install', (data) => handleStartInstallModelScope(data), 'POST');
 
   await sidecarApp.run();
 
   const watchedPaths = [
     path.join(__dirname, 'server.mjs'),
-    ...['paths.mjs', 'registry.mjs', 'scanner.mjs', 'github.mjs', 'redskill.mjs', 'recycle.mjs', 'installer.mjs'].map((f) =>
+    ...['paths.mjs', 'registry.mjs', 'scanner.mjs', 'github.mjs', 'modelscope.mjs', 'redskill.mjs', 'recycle.mjs', 'installer.mjs'].map((f) =>
       path.join(__dirname, 'lib', f)
     )
   ];
@@ -424,6 +637,14 @@ if (!isStandalone && hasSidecarSdkEnv) {
           }
           if (url.pathname === '/api/redskill/manage') {
             sendJson(res, 200, handleStartManageRedSkill(data));
+            return;
+          }
+          if (url.pathname === '/api/modelscope/inspect') {
+            sendJson(res, 200, await inspectModelScopeSkills(data?.inputs || data?.url, dataDir));
+            return;
+          }
+          if (url.pathname === '/api/modelscope/install') {
+            sendJson(res, 200, handleStartInstallModelScope(data));
             return;
           }
           sendJson(res, 404, { error: 'Not found' });

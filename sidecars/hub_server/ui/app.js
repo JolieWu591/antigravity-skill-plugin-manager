@@ -14,9 +14,11 @@ const state = {
   checkingAll: false,
   addSourceTab: 'github',
   inspectedRepo: null,
+  inspectedModelScope: null,
   inspectedRedSkill: null,
   manageRsTargetKey: null,
   bindTargetKey: null,
+  bindSkillDir: null,
   activeJobId: null,
   jobTimer: null
 };
@@ -47,6 +49,7 @@ const els = {
   btnCancelAdd: document.getElementById('btn-cancel-add'),
   addSourceTabs: document.getElementById('add-source-tabs'),
   addPaneGithub: document.getElementById('add-pane-github'),
+  addPaneModelscope: document.getElementById('add-pane-modelscope'),
   addPaneRedskill: document.getElementById('add-pane-redskill'),
   addRepoUrl: document.getElementById('add-repo-url'),
   btnInspectRepo: document.getElementById('btn-inspect-repo'),
@@ -63,6 +66,18 @@ const els = {
   previewSkillCount: document.getElementById('preview-skill-count'),
   btnToggleAllSkills: document.getElementById('btn-toggle-all-skills'),
   previewSkillsList: document.getElementById('preview-skills-list'),
+  msInputs: document.getElementById('ms-inputs'),
+  btnMsInspect: document.getElementById('btn-ms-inspect'),
+  msInspectError: document.getElementById('ms-inspect-error'),
+  msInspectPreview: document.getElementById('ms-inspect-preview'),
+  msInstallMode: document.getElementById('ms-install-mode'),
+  msPluginNameWrap: document.getElementById('ms-plugin-name-wrap'),
+  msPluginMetaWrap: document.getElementById('ms-plugin-meta-wrap'),
+  msPluginName: document.getElementById('ms-plugin-name'),
+  msDisplayName: document.getElementById('ms-display-name'),
+  msPluginDesc: document.getElementById('ms-plugin-desc'),
+  msCollision: document.getElementById('ms-collision'),
+  msPreviewList: document.getElementById('ms-preview-list'),
   rsSearchQuery: document.getElementById('rs-search-query'),
   btnRsSearch: document.getElementById('btn-rs-search'),
   rsSearchResults: document.getElementById('rs-search-results'),
@@ -94,10 +109,14 @@ const els = {
   manageRsError: document.getElementById('manage-rs-error'),
   btnConfirmManageRs: document.getElementById('btn-confirm-manage-rs'),
   bindModal: document.getElementById('bind-modal'),
+  bindModalTitle: document.getElementById('bind-modal-title'),
   btnCloseBind: document.getElementById('btn-close-bind'),
   btnCancelBind: document.getElementById('btn-cancel-bind'),
+  btnUnbindSource: document.getElementById('btn-unbind-source'),
   bindTargetName: document.getElementById('bind-target-name'),
+  bindMultiHint: document.getElementById('bind-multi-hint'),
   bindRepoUrl: document.getElementById('bind-repo-url'),
+  bindDetectedHint: document.getElementById('bind-detected-hint'),
   bindBranch: document.getElementById('bind-branch'),
   bindSubpath: document.getElementById('bind-subpath'),
   bindError: document.getElementById('bind-error'),
@@ -204,14 +223,24 @@ function getCategoryBadge(item) {
     if (item.sourceType === 'redskill') {
       return '<span class="pill pill-info">外部插件 · RedSkill</span>';
     }
+    if (item.sourceType === 'modelscope') {
+      return '<span class="pill pill-info">外部插件 · 魔搭</span>';
+    }
+    if (item.sourceType === 'multi-source') {
+      return '<span class="pill pill-info">外部插件 · 混合源</span>';
+    }
     return item.adapter === 'claude-plugin' || item.adapter === 'claude-marketplace'
       ? '<span class="pill pill-info">外部插件 · Claude转换</span>'
       : '<span class="pill pill-info">外部插件</span>';
   }
   if (item.category === 'standalone-skill') {
-    return item.sourceType === 'redskill'
-      ? '<span class="pill pill-info">独立 Skill · RedSkill</span>'
-      : '<span class="pill pill-info">独立 Skill</span>';
+    if (item.sourceType === 'redskill') {
+      return '<span class="pill pill-info">独立 Skill · RedSkill</span>';
+    }
+    if (item.sourceType === 'modelscope') {
+      return '<span class="pill pill-info">独立 Skill · 魔搭</span>';
+    }
+    return '<span class="pill pill-info">独立 Skill</span>';
   }
   if (item.category === 'community-installer') return '<span class="pill pill-neutral">社区特殊插件</span>';
   if (item.category === 'official') return '<span class="pill pill-neutral">官方商店</span>';
@@ -221,7 +250,8 @@ function getCategoryBadge(item) {
 function hasTrackedUpstream(item) {
   return Boolean(
     item.repoUrl ||
-      (item.sourceType === 'redskill' && item.redskillSkills && Object.keys(item.redskillSkills).length > 0)
+      (item.sourceType === 'redskill' && item.redskillSkills && Object.keys(item.redskillSkills).length > 0) ||
+      (item.skillSources && Object.keys(item.skillSources).length > 0)
   );
 }
 
@@ -274,7 +304,7 @@ function renderCardActions(item) {
     );
   } else if (!tracked) {
     parts.push(
-      `<button class="btn btn-sm btn-accent" data-action="bind" data-key="${escapeHtml(item.key)}">绑定 GitHub 源</button>`
+      `<button class="btn btn-sm btn-accent" data-action="bind" data-key="${escapeHtml(item.key)}">绑定上游源</button>`
     );
   }
 
@@ -310,19 +340,79 @@ function renderCards() {
       const latestText = [latestVer, latestSha].filter(Boolean).join(' ') || '尚未检测';
       const tracked = hasTrackedUpstream(item);
 
+      const allowPerSkillBind =
+        item.kind === 'plugin' &&
+        item.category === 'external-plugin' &&
+        item.sourceType !== 'redskill' &&
+        item.adapter !== 'claude-marketplace' &&
+        item.adapter !== 'claude-plugin' &&
+        (item.sourceType === 'multi-source' || !tracked);
+
       const renderSkillChip = (s) => {
+        const ms = s.skillSource || item.skillSources?.[s.dirName] || item.skillSources?.[s.name] || null;
         let verPill = '';
-        if (s.installedVersion || s.latestVersion) {
+        if (ms) {
+          const curTag = [ms.installedVersion ? `v${ms.installedVersion}` : '', ms.installedSha ? `@${ms.installedSha}` : '']
+            .filter(Boolean)
+            .join(' ');
+          const latTag = [ms.latestVersion ? `v${ms.latestVersion}` : '', ms.latestSha ? `@${ms.latestSha}` : '']
+            .filter(Boolean)
+            .join(' ');
+          const hasUpd = ms.status === 'update-available' && latTag;
+          const txt = hasUpd ? `${curTag || '?'} → ${latTag}` : curTag || latTag || '已绑定';
+          verPill = `<span class="skill-ver-pill ${hasUpd ? 'is-outdated' : ''}" title="${escapeHtml(
+            ms.lastError || ''
+          )}">${escapeHtml(txt)}</span>`;
+        } else if (s.installedVersion || s.latestVersion || s.version) {
           const hasUpd = s.updateStatus === 'update-available' && s.latestVersion;
           const txt = hasUpd
             ? `v${s.installedVersion || '?'} → v${s.latestVersion}`
-            : `v${s.installedVersion || s.latestVersion}`;
+            : `v${s.installedVersion || s.latestVersion || s.version}`;
           verPill = `<span class="skill-ver-pill ${hasUpd ? 'is-outdated' : ''}">${escapeHtml(txt)}</span>`;
         }
+
+        let srcPill = '';
+        let skillActions = '';
+        if (allowPerSkillBind) {
+          const dirKey = s.dirName || s.name;
+          if (ms?.repoUrl) {
+            const isMs = ms.sourceType === 'modelscope' || String(ms.repoUrl).includes('modelscope.cn');
+            srcPill = `<a class="skill-src-pill ${isMs ? 'src-ms' : 'src-gh'}" href="${escapeHtml(
+              ms.repoUrl
+            )}" target="_blank" rel="noreferrer">${isMs ? '魔搭' : 'GitHub'} ↗</a>`;
+          } else {
+            srcPill = '<span class="skill-src-pill src-none">未绑定</span>';
+          }
+          const actBtns = [
+            `<button type="button" class="btn-link btn-xs" data-action="bind-skill" data-key="${escapeHtml(
+              item.key
+            )}" data-skill-dir="${escapeHtml(dirKey)}">${ms ? '换源' : '绑定源'}</button>`
+          ];
+          if (ms?.repoUrl) {
+            actBtns.push(
+              `<button type="button" class="btn-link btn-xs" data-action="check-skill" data-key="${escapeHtml(
+                item.key
+              )}" data-skill-dir="${escapeHtml(dirKey)}">查更新</button>`
+            );
+            if (ms.status === 'update-available') {
+              actBtns.push(
+                `<button type="button" class="btn-link btn-xs btn-xs-primary" data-action="update-skill" data-key="${escapeHtml(
+                  item.key
+                )}" data-skill-dir="${escapeHtml(dirKey)}">更新</button>`
+              );
+            }
+          }
+          skillActions = `<span class="skill-chip-actions">${actBtns.join('')}</span>`;
+        }
+
         const isCmd = s.entryKind === 'command';
         const cmdPill = isCmd ? '<span class="skill-cmd-pill">/命令</span>' : '';
         const label = isCmd ? `/${s.name}` : s.name;
-        return `<div class="skill-chip"><span class="skill-chip-name">${escapeHtml(label)}${cmdPill}${verPill}</span><span class="skill-chip-desc" title="${escapeHtml(s.description)}">${escapeHtml(s.description || '无描述')}</span></div>`;
+        return `<div class="skill-chip"><div class="skill-chip-head"><span class="skill-chip-name">${escapeHtml(
+          label
+        )}${cmdPill}${verPill}${srcPill}</span>${skillActions}</div><span class="skill-chip-desc" title="${escapeHtml(
+          s.description
+        )}">${escapeHtml(s.description || '无描述')}</span></div>`;
       };
 
       const hasMarketplace = Array.isArray(item.marketplacePlugins) && item.marketplacePlugins.length > 0;
@@ -386,11 +476,22 @@ function renderCards() {
         item.status === 'error' && item.lastError
           ? `<span class="pill pill-err">${escapeHtml(item.lastError)}</span>`
           : '';
-      const sourceLinkHtml = item.repoUrl
-        ? `<a class="repo-link" href="${escapeHtml(item.repoUrl)}" target="_blank" rel="noreferrer">${escapeHtml(item.repoUrl.replace('https://github.com/', ''))} ↗</a>`
-        : item.sourceType === 'redskill'
-          ? `<a class="repo-link" href="${escapeHtml(item.latestUrl || 'https://redskill.xiaohongshu.net/')}" target="_blank" rel="noreferrer">RedSkill 商店 ↗</a>`
-          : '';
+      const sourceLinkHtml =
+        item.sourceType === 'multi-source'
+          ? '<span class="meta-chip">上游: <code>混合多源（展开 Skill 列表管理）</code></span>'
+          : item.repoUrl
+            ? item.repoUrl.includes('modelscope.cn/skills/')
+              ? `<a class="repo-link" href="${escapeHtml(item.repoUrl)}" target="_blank" rel="noreferrer">魔搭 · ${escapeHtml(
+                  item.repoUrl.replace(/^https:\/\/(?:www\.)?modelscope\.cn\/skills\//, '')
+                )} ↗</a>`
+              : `<a class="repo-link" href="${escapeHtml(item.repoUrl)}" target="_blank" rel="noreferrer">${escapeHtml(
+                  item.repoUrl.replace('https://github.com/', '')
+                )} ↗</a>`
+            : item.sourceType === 'redskill'
+              ? `<a class="repo-link" href="${escapeHtml(
+                  item.latestUrl || 'https://redskill.xiaohongshu.net/'
+                )}" target="_blank" rel="noreferrer">RedSkill 商店 ↗</a>`
+              : '';
 
       return `
       <article class="ext-card">
@@ -456,11 +557,14 @@ async function checkAll() {
   }
 }
 
-async function checkSingle(key) {
+async function checkSingle(key, skillDir = null) {
   state.busyKeys.add(key);
   renderCards();
   try {
-    state.inventory = await apiFetch('/api/check', { method: 'POST', body: { key } });
+    state.inventory = await apiFetch('/api/check', {
+      method: 'POST',
+      body: skillDir ? { key, skillDir } : { key }
+    });
   } catch (err) {
     alert(`检查失败: ${err.message}`);
   } finally {
@@ -509,12 +613,15 @@ function startJobPolling(jobId, title) {
   state.jobTimer = setInterval(poll, 700);
 }
 
-async function startUpdate(key) {
+async function startUpdate(key, skillDir = null) {
   state.busyKeys.add(key);
   renderCards();
   try {
-    const res = await apiFetch('/api/update', { method: 'POST', body: { key } });
-    startJobPolling(res.jobId, `正在更新 ${key}`);
+    const res = await apiFetch('/api/update', {
+      method: 'POST',
+      body: skillDir ? { key, skillDir } : { key }
+    });
+    startJobPolling(res.jobId, skillDir ? `正在更新 ${key} (${skillDir})` : `正在更新 ${key}`);
   } catch (err) {
     alert(`启动更新失败: ${err.message}`);
   } finally {
@@ -533,14 +640,19 @@ async function startUpdateAll() {
 }
 
 function switchAddSourceTab(tab) {
-  state.addSourceTab = tab === 'redskill' ? 'redskill' : 'github';
+  state.addSourceTab = tab === 'redskill' ? 'redskill' : tab === 'modelscope' ? 'modelscope' : 'github';
   for (const btn of els.addSourceTabs.querySelectorAll('.tab')) {
     btn.classList.toggle('active', btn.dataset.sourceTab === state.addSourceTab);
   }
   els.addPaneGithub.hidden = state.addSourceTab !== 'github';
+  els.addPaneModelscope.hidden = state.addSourceTab !== 'modelscope';
   els.addPaneRedskill.hidden = state.addSourceTab !== 'redskill';
   els.btnConfirmInstall.disabled =
-    state.addSourceTab === 'github' ? !state.inspectedRepo : !state.inspectedRedSkill;
+    state.addSourceTab === 'github'
+      ? !state.inspectedRepo
+      : state.addSourceTab === 'modelscope'
+        ? !state.inspectedModelScope
+        : !state.inspectedRedSkill;
 }
 
 function openAddModal() {
@@ -549,6 +661,9 @@ function openAddModal() {
   els.addRepoUrl.value = '';
   els.inspectError.hidden = true;
   els.inspectPreview.hidden = true;
+  els.msInputs.value = '';
+  els.msInspectError.hidden = true;
+  els.msInspectPreview.hidden = true;
   els.rsSearchQuery.value = '';
   els.rsSearchResults.hidden = true;
   els.rsSearchResults.innerHTML = '';
@@ -558,6 +673,7 @@ function openAddModal() {
   els.rsAllowRisky.checked = false;
   els.btnConfirmInstall.disabled = true;
   state.inspectedRepo = null;
+  state.inspectedModelScope = null;
   state.inspectedRedSkill = null;
   els.addRepoUrl.focus();
 }
@@ -680,6 +796,70 @@ function appendIdentifierToTextarea(textareaEl, id) {
   }
 }
 
+async function inspectModelScope() {
+  const raw = els.msInputs.value.trim();
+  if (!raw) return;
+  els.msInspectError.hidden = true;
+  els.msInspectPreview.hidden = true;
+  els.btnConfirmInstall.disabled = true;
+  els.btnMsInspect.disabled = true;
+  els.btnMsInspect.textContent = '扫描中...';
+
+  try {
+    const data = await apiFetch('/api/modelscope/inspect', {
+      method: 'POST',
+      body: { inputs: raw }
+    });
+    state.inspectedModelScope = data;
+    els.msInstallMode.value = data.skills?.length === 1 ? 'skills' : 'plugin';
+    const isPlugin = els.msInstallMode.value === 'plugin';
+    els.msPluginNameWrap.hidden = !isPlugin;
+    els.msPluginMetaWrap.hidden = !isPlugin;
+    els.msPluginName.value = data.suggestedName || '';
+    els.msDisplayName.value = '';
+    els.msPluginDesc.value = '';
+
+    const colls = (data.skills || []).filter((s) => s.collision?.exists).map((s) => s.skillDirName);
+    if (data.pluginCollision || colls.length > 0) {
+      els.msCollision.hidden = false;
+      els.msCollision.textContent = `注意存在同名项（安装时会自动将旧版移入回收站备份）：${[
+        data.pluginCollision && isPlugin ? `插件 ${data.suggestedName}` : null,
+        colls.length ? `Skill: ${colls.join(', ')}` : null
+      ]
+        .filter(Boolean)
+        .join('；')}`;
+    } else {
+      els.msCollision.hidden = true;
+    }
+
+    els.msPreviewList.innerHTML = (data.skills || [])
+      .map((s) => {
+        const verTag = s.version ? `v${s.version} · ` : '';
+        const junkNote =
+          s.junkCount > 0 ? ` <span class="pill pill-info">将自动清理 ${s.junkCount} 个垃圾文件</span>` : '';
+        const scriptNote =
+          s.scripts?.length > 0
+            ? ` <span class="pill pill-warn">含 ${s.scripts.length} 个脚本</span>`
+            : ' <span class="pill pill-ok">纯文档</span>';
+        return `<div class="preview-skill-item">
+          <span><strong>${escapeHtml(s.skillDirName)}</strong> <span class="mono-muted">${escapeHtml(
+            `${s.owner}/${s.slug}`
+          )} · ${escapeHtml(verTag)}@${escapeHtml(s.shortSha)} · ${s.fileCount} 文件</span>${scriptNote}${junkNote}</span>
+        </div>`;
+      })
+      .join('');
+
+    els.msInspectPreview.hidden = false;
+    els.btnConfirmInstall.disabled = false;
+  } catch (err) {
+    els.msInspectError.hidden = false;
+    els.msInspectError.textContent = err.message;
+  } finally {
+    els.btnMsInspect.disabled = false;
+    els.btnMsInspect.textContent = '扫描预检';
+  }
+}
+
 async function inspectRedSkill() {
   const raw = els.rsIdentifiers.value.trim();
   if (!raw) return;
@@ -741,6 +921,27 @@ async function inspectRedSkill() {
 }
 
 async function confirmInstall() {
+  if (state.addSourceTab === 'modelscope') {
+    const data = state.inspectedModelScope;
+    if (!data) return;
+    const mode = els.msInstallMode.value;
+    const pluginName = els.msPluginName.value.trim() || data.suggestedName;
+    const displayName = els.msDisplayName.value.trim() || pluginName;
+    const description = els.msPluginDesc.value.trim();
+    const inputs = (data.skills || []).map((s) => s.repoUrl);
+    closeAddModal();
+    try {
+      const res = await apiFetch('/api/modelscope/install', {
+        method: 'POST',
+        body: { inputs, mode, pluginName, displayName, description }
+      });
+      startJobPolling(res.jobId, `安装魔搭 ${mode === 'plugin' ? displayName : `${inputs.length} 个 Skill`}`.trim());
+    } catch (err) {
+      alert(`启动安装失败: ${err.message}`);
+    }
+    return;
+  }
+
   if (state.addSourceTab === 'redskill') {
     const data = state.inspectedRedSkill;
     if (!data) return;
@@ -862,14 +1063,48 @@ async function confirmManageRedSkill() {
   }
 }
 
-function openBindModal(key) {
+function updateBindDetectedHint() {
+  const val = els.bindRepoUrl.value.trim();
+  if (!val) {
+    els.bindDetectedHint.textContent = '自动识别 GitHub 仓库或魔搭 Skill 地址。';
+    return;
+  }
+  if (/^https:\/\/(?:www\.)?modelscope\.cn\/skills\//i.test(val)) {
+    els.bindDetectedHint.textContent = '已识别：魔搭 ModelScope（将使用 git ls-remote 零限流追踪）';
+  } else if (/^https:\/\/github\.com\//i.test(val)) {
+    els.bindDetectedHint.textContent = '已识别：GitHub 仓库（将使用 git ls-remote 零限流追踪）';
+  } else {
+    els.bindDetectedHint.textContent = '支持 https://github.com/owner/repo 或 https://www.modelscope.cn/skills/owner/slug';
+  }
+}
+
+function openBindModal(key, skillDir = null) {
   const item = state.inventory?.items?.find((i) => i.key === key);
   if (!item) return;
   state.bindTargetKey = key;
-  els.bindTargetName.textContent = item.displayName;
-  els.bindRepoUrl.value = item.repoUrl || '';
-  els.bindBranch.value = item.branch || 'main';
-  els.bindSubpath.value = item.subpath || '';
+  state.bindSkillDir = skillDir;
+
+  if (skillDir) {
+    const skillObj = (item.skills || []).find((s) => (s.dirName || s.name) === skillDir);
+    const existingSrc = skillObj?.skillSource || item.skillSources?.[skillDir] || null;
+    els.bindModalTitle.textContent = '绑定子 Skill 上游源';
+    els.bindTargetName.textContent = `${item.displayName} / ${skillDir}`;
+    els.bindMultiHint.hidden = true;
+    els.bindRepoUrl.value = existingSrc?.repoUrl || '';
+    els.bindBranch.value = existingSrc?.branch || '';
+    els.bindSubpath.value = existingSrc?.subpath || '';
+    els.btnUnbindSource.hidden = !existingSrc?.repoUrl;
+  } else {
+    els.bindModalTitle.textContent = '绑定上游源';
+    els.bindTargetName.textContent = item.displayName;
+    els.bindMultiHint.hidden = !(item.kind === 'plugin' && (item.skillCount || 0) >= 2 && !hasTrackedUpstream(item));
+    els.bindRepoUrl.value = item.repoUrl || '';
+    els.bindBranch.value = item.repoUrl ? item.branch || '' : '';
+    els.bindSubpath.value = item.subpath || '';
+    els.btnUnbindSource.hidden = !item.repoUrl;
+  }
+
+  updateBindDetectedHint();
   els.bindError.hidden = true;
   els.bindModal.hidden = false;
   els.bindRepoUrl.focus();
@@ -878,6 +1113,7 @@ function openBindModal(key) {
 function closeBindModal() {
   els.bindModal.hidden = true;
   state.bindTargetKey = null;
+  state.bindSkillDir = null;
 }
 
 async function confirmBind() {
@@ -885,7 +1121,7 @@ async function confirmBind() {
   const repoUrl = els.bindRepoUrl.value.trim();
   if (!repoUrl) {
     els.bindError.hidden = false;
-    els.bindError.textContent = '请输入 GitHub 仓库链接';
+    els.bindError.textContent = '请输入 GitHub 或魔搭仓库链接';
     return;
   }
   els.btnConfirmBind.disabled = true;
@@ -895,9 +1131,37 @@ async function confirmBind() {
       method: 'POST',
       body: {
         key: state.bindTargetKey,
+        ...(state.bindSkillDir ? { skillDir: state.bindSkillDir } : {}),
         repoUrl,
-        branch: els.bindBranch.value.trim() || 'main',
+        branch: els.bindBranch.value.trim(),
         subpath: els.bindSubpath.value.trim()
+      }
+    });
+    if (state.bindSkillDir) {
+      state.expandedCards.add(state.bindTargetKey);
+    }
+    closeBindModal();
+    renderSummary();
+    renderCards();
+  } catch (err) {
+    els.bindError.hidden = false;
+    els.bindError.textContent = err.message;
+  } finally {
+    els.btnConfirmBind.disabled = false;
+  }
+}
+
+async function unbindSource() {
+  if (!state.bindTargetKey) return;
+  els.btnUnbindSource.disabled = true;
+  els.bindError.hidden = true;
+  try {
+    state.inventory = await apiFetch('/api/bind-source', {
+      method: 'POST',
+      body: {
+        key: state.bindTargetKey,
+        ...(state.bindSkillDir ? { skillDir: state.bindSkillDir } : {}),
+        unbind: true
       }
     });
     closeBindModal();
@@ -907,7 +1171,7 @@ async function confirmBind() {
     els.bindError.hidden = false;
     els.bindError.textContent = err.message;
   } finally {
-    els.btnConfirmBind.disabled = false;
+    els.btnUnbindSource.disabled = false;
   }
 }
 
@@ -967,6 +1231,12 @@ els.cardsContainer.addEventListener('click', (e) => {
     openManageRedSkillModal(key);
   } else if (action === 'bind') {
     openBindModal(key);
+  } else if (action === 'bind-skill') {
+    openBindModal(key, btn.dataset.skillDir || null);
+  } else if (action === 'check-skill') {
+    void checkSingle(key, btn.dataset.skillDir || null);
+  } else if (action === 'update-skill') {
+    void startUpdate(key, btn.dataset.skillDir || null);
   } else if (action === 'retry-load') {
     void refreshInventory();
   }
@@ -988,6 +1258,12 @@ els.addSourceTabs.addEventListener('click', (e) => {
 els.btnCloseAdd.addEventListener('click', closeAddModal);
 els.btnCancelAdd.addEventListener('click', closeAddModal);
 els.btnInspectRepo.addEventListener('click', inspectRepo);
+els.btnMsInspect.addEventListener('click', inspectModelScope);
+els.msInstallMode.addEventListener('change', () => {
+  const isPlugin = els.msInstallMode.value === 'plugin';
+  els.msPluginNameWrap.hidden = !isPlugin;
+  els.msPluginMetaWrap.hidden = !isPlugin;
+});
 els.btnRsSearch.addEventListener('click', () => {
   void searchRedSkillStore(els.rsSearchQuery, els.rsSearchResults, els.rsIdentifiers, els.btnRsSearch);
 });
@@ -1031,7 +1307,9 @@ els.btnConfirmManageRs.addEventListener('click', confirmManageRedSkill);
 
 els.btnCloseBind.addEventListener('click', closeBindModal);
 els.btnCancelBind.addEventListener('click', closeBindModal);
+els.btnUnbindSource.addEventListener('click', unbindSource);
 els.btnConfirmBind.addEventListener('click', confirmBind);
+els.bindRepoUrl.addEventListener('input', updateBindDetectedHint);
 
 void refreshInventory();
 })();

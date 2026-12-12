@@ -7,6 +7,7 @@ import {
   PLUGINS_DIR,
   SKILL_LOCK_PATH
 } from './paths.mjs';
+import { isModelScopeUrl } from './modelscope.mjs';
 import { seedKnownItems } from './registry.mjs';
 
 export function parseFrontmatter(markdownText) {
@@ -78,6 +79,17 @@ function extractGitHubRepoUrl(candidate) {
   return `https://github.com/${m[1]}/${m[2]}`;
 }
 
+function extractModelScopeSkillUrl(candidate) {
+  if (!candidate) return null;
+  const raw = typeof candidate === 'string' ? candidate : candidate.url;
+  if (typeof raw !== 'string') return null;
+  const m = raw
+    .trim()
+    .match(/^https:\/\/(?:www\.)?modelscope\.cn\/skills\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i);
+  if (!m) return null;
+  return `https://www.modelscope.cn/skills/${m[1]}/${m[2].replace(/\.git$/i, '')}`;
+}
+
 function readSkillsUnderDir(skillsDir) {
   if (!fs.existsSync(skillsDir)) return [];
   const entries = fs.readdirSync(skillsDir, { withFileTypes: true });
@@ -96,6 +108,7 @@ function readSkillsUnderDir(skillsDir) {
     skills.push({
       name: fm.name || entry.name,
       dirName: entry.name,
+      version: fm.version || null,
       description: fm.description || '',
       disableModelInvocation: fm['disable-model-invocation'] === 'true'
     });
@@ -127,7 +140,9 @@ function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
     const repoUrl =
       extractGitHubRepoUrl(manifest.repository) ||
       extractGitHubRepoUrl(manifest.author) ||
-      extractGitHubRepoUrl(manifest.homepage);
+      extractGitHubRepoUrl(manifest.homepage) ||
+      extractModelScopeSkillUrl(manifest.repository) ||
+      extractModelScopeSkillUrl(manifest.homepage);
 
     let category = 'external-plugin';
     let defaultUpdateMode = repoUrl ? 'auto-update' : 'untracked';
@@ -217,7 +232,7 @@ function scanStandaloneSkillsOnDisk(
           name: fm.name || entry.name,
           displayName: fm.name || entry.name,
           description: fm.description || '',
-          version: null,
+          version: fm.version || null,
           path: realPath,
           locations: [label],
           paths: [fullPath],
@@ -270,9 +285,24 @@ export function scanInventory(dataDir, opts = {}) {
     const repoUrl = reg.repoUrl !== undefined ? reg.repoUrl : item.repoUrl;
     const redskillSkills =
       reg.redskillSkills && typeof reg.redskillSkills === 'object' ? reg.redskillSkills : null;
-    const sourceType = reg.sourceType || (repoUrl ? 'github' : redskillSkills ? 'redskill' : null);
+    const skillSources =
+      reg.skillSources && typeof reg.skillSources === 'object' ? reg.skillSources : null;
+    const hasMultiSources = Boolean(skillSources && Object.keys(skillSources).length > 0);
+    const sourceType =
+      reg.sourceType ||
+      (hasMultiSources
+        ? 'multi-source'
+        : repoUrl
+          ? isModelScopeUrl(repoUrl)
+            ? 'modelscope'
+            : 'github'
+          : redskillSkills
+            ? 'redskill'
+            : null);
     const hasUpstream = Boolean(
-      repoUrl || (sourceType === 'redskill' && redskillSkills && Object.keys(redskillSkills).length > 0)
+      repoUrl ||
+        (sourceType === 'redskill' && redskillSkills && Object.keys(redskillSkills).length > 0) ||
+        hasMultiSources
     );
     const updateMode =
       reg.updateMode ||
@@ -281,7 +311,7 @@ export function scanInventory(dataDir, opts = {}) {
         : item.category === 'self'
           ? 'self'
           : hasUpstream
-            ? sourceType === 'redskill'
+            ? sourceType === 'redskill' || sourceType === 'multi-source' || sourceType === 'modelscope'
               ? 'auto-update'
               : item.defaultUpdateMode
             : 'untracked');
@@ -306,20 +336,46 @@ export function scanInventory(dataDir, opts = {}) {
 
     const annotatedSkills = (item.skills || []).map((s) => {
       const rs = redskillSkills?.[s.dirName] || redskillSkills?.[s.name] || null;
+      const ms = skillSources?.[s.dirName] || skillSources?.[s.name] || null;
       const subPlugin = subPluginBySkill.get(s.dirName) || subPluginBySkill.get(s.name) || null;
       const entryKind = entryKindBySkill.get(s.dirName) || entryKindBySkill.get(s.name) || null;
       const mpExtra = subPlugin || entryKind ? { subPlugin, entryKind } : {};
-      if (!rs && !subPlugin && !entryKind) return s;
+      const msExtra = ms
+        ? {
+            skillSource: {
+              sourceType: ms.sourceType || null,
+              repoUrl: ms.repoUrl || null,
+              branch: ms.branch || null,
+              subpath: ms.subpath || '',
+              installedVersion: ms.installedVersion || s.version || null,
+              installedSha: ms.installedSha || null,
+              latestVersion: ms.latestVersion || null,
+              latestSha: ms.latestSha || null,
+              latestUrl: ms.latestUrl || ms.repoUrl || null,
+              status: ms.status || 'unknown',
+              lastCheckedAt: ms.lastCheckedAt || null,
+              lastError: ms.lastError || null
+            }
+          }
+        : {};
+      if (!rs && !ms && !subPlugin && !entryKind) return s;
       return {
         ...s,
         ...mpExtra,
+        ...msExtra,
         ...(rs
           ? {
               installedVersion: rs.installedVersion || null,
               latestVersion: rs.latestVersion || null,
               updateStatus: rs.status || null
             }
-          : {})
+          : ms
+            ? {
+                installedVersion: ms.installedVersion || s.version || null,
+                latestVersion: ms.latestVersion || null,
+                updateStatus: ms.status || null
+              }
+            : {})
       };
     });
 
@@ -342,6 +398,7 @@ export function scanInventory(dataDir, opts = {}) {
       branch: reg.branch || 'main',
       subpath: reg.subpath !== undefined ? reg.subpath : item.subpath || '',
       redskillSkills,
+      skillSources,
       marketplacePlugins,
       adapter,
       updateMode,
@@ -378,7 +435,8 @@ export function scanInventory(dataDir, opts = {}) {
   const trackableItems = merged.filter(
     (x) =>
       (Boolean(x.repoUrl) ||
-        (x.sourceType === 'redskill' && x.redskillSkills && Object.keys(x.redskillSkills).length > 0)) &&
+        (x.sourceType === 'redskill' && x.redskillSkills && Object.keys(x.redskillSkills).length > 0) ||
+        Boolean(x.skillSources && Object.keys(x.skillSources).length > 0)) &&
       x.category !== 'official' &&
       x.category !== 'self'
   );

@@ -143,6 +143,7 @@ export async function checkItemUpdate(item, registryEntry = {}) {
   const rawUrl = registryEntry.repoUrl || item.repoUrl;
   if (!rawUrl) {
     return {
+      sourceType: 'github',
       status: 'untracked',
       lastCheckedAt: checkedAt
     };
@@ -262,6 +263,7 @@ export async function checkItemUpdate(item, registryEntry = {}) {
     }
 
     return {
+      sourceType: 'github',
       repoUrl: parsed.repoUrl,
       branch: resolvedBranch,
       subpath,
@@ -278,6 +280,7 @@ export async function checkItemUpdate(item, registryEntry = {}) {
     };
   } catch (err) {
     return {
+      sourceType: 'github',
       lastCheckedAt: checkedAt,
       status: 'error',
       lastError: err?.message || String(err)
