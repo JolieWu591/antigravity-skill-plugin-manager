@@ -324,6 +324,10 @@ function hasTrackedUpstream(item) {
 function getStatusBadge(item) {
   if (item.category === 'official') return '<span class="pill pill-neutral">官方自动托管</span>';
   if (item.category === 'self') return '<span class="pill pill-ok">运行中</span>';
+  if (item.updateMode === 'client-managed') {
+    const label = item.managedBy ? `客户端托管 · ${item.managedBy}` : '客户端托管';
+    return `<span class="pill pill-neutral" title="${escapeHtml(item.managedHint || '由外部桌面客户端自带维护')}">${escapeHtml(label)}</span>`;
+  }
   if (!hasTrackedUpstream(item)) return '<span class="pill pill-neutral">未绑定上游</span>';
   if (item.status === 'update-available') return '<span class="pill pill-warn">发现新版本</span>';
   if (item.status === 'up-to-date') return '<span class="pill pill-ok">已是最新</span>';
@@ -388,7 +392,7 @@ function renderCardActions(item) {
       parts.push(
         `<a class="btn btn-sm" href="${escapeHtml(releaseHref)}" target="_blank" rel="noreferrer">查看 Release ↗</a>`
       );
-    } else if (!tracked) {
+    } else if (!tracked && item.updateMode !== 'client-managed') {
       parts.push(
         `<button class="btn btn-sm btn-accent" data-action="bind" data-key="${escapeHtml(item.key)}">绑定上游源</button>`
       );
@@ -603,6 +607,11 @@ function renderCards() {
         <div class="ext-meta-row">
           <span class="meta-chip">当前: <code>${escapeHtml(curText)}</code></span>
           ${tracked ? `<span class="meta-chip">最新: <code>${escapeHtml(latestText)}</code></span>` : ''}
+          ${
+            item.updateMode === 'client-managed' && item.managedHint
+              ? `<span class="meta-chip">维护: ${escapeHtml(item.managedHint)}</span>`
+              : ''
+          }
           ${item.latestSummary ? `<span class="meta-chip">摘要: ${escapeHtml(item.latestSummary)}</span>` : ''}
           ${locText ? `<span class="meta-chip">路径: <code>${escapeHtml(locText)}</code></span>` : ''}
           ${

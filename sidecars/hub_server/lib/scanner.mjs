@@ -10,6 +10,30 @@ import {
 import { isModelScopeUrl } from './modelscope.mjs';
 import { seedKnownItems } from './registry.mjs';
 
+function compareSemverLoose(a, b) {
+  if (!a || !b) return null;
+  const parse = (v) =>
+    String(v)
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10));
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.length === 0 || pb.length === 0 || pa.some(Number.isNaN) || pb.some(Number.isNaN)) {
+    return null;
+  }
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x > y) return 1;
+    if (x < y) return -1;
+  }
+  return 0;
+}
+
 export function parseFrontmatter(markdownText) {
   const match = markdownText.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!match) return {};
@@ -19,6 +43,17 @@ export function parseFrontmatter(markdownText) {
   let currentKey = null;
   let blockMode = null;
   let blockLines = [];
+  let nestedParent = null;
+
+  const stripQuotes = (s) => {
+    if (
+      (s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("'") && s.endsWith("'"))
+    ) {
+      return s.slice(1, -1);
+    }
+    return s;
+  };
 
   const flushBlock = () => {
     if (currentKey && blockMode) {
@@ -38,25 +73,38 @@ export function parseFrontmatter(markdownText) {
       flushBlock();
     }
 
+    if (nestedParent && /^\s+/.test(line)) {
+      const subKv = line.match(/^\s+([A-Za-z0-9_-]+):\s*(.*)$/);
+      if (subKv) {
+        if (!result[nestedParent] || typeof result[nestedParent] !== 'object') {
+          result[nestedParent] = {};
+        }
+        result[nestedParent][subKv[1]] = stripQuotes(subKv[2].trim());
+      }
+      continue;
+    }
+
+    nestedParent = null;
+
     const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1];
-    let val = kv[2].trim();
+    const val = kv[2].trim();
     if (val === '>-' || val === '>' || val === '|-' || val === '|') {
       currentKey = key;
       blockMode = val;
       blockLines = [];
+    } else if (val === '') {
+      result[key] = '';
+      nestedParent = key;
     } else {
-      if (
-        (val.startsWith('"') && val.endsWith('"')) ||
-        (val.startsWith("'") && val.endsWith("'"))
-      ) {
-        val = val.slice(1, -1);
-      }
-      result[key] = val;
+      result[key] = stripQuotes(val);
     }
   }
   flushBlock();
+  if (!result.version && result.metadata && typeof result.metadata === 'object' && result.metadata.version) {
+    result.version = result.metadata.version;
+  }
   return result;
 }
 
@@ -125,6 +173,7 @@ function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     const dir = entry.name;
+    if (dir.startsWith('chuanban-')) continue;
     const fullPath = path.join(pluginsDir, dir);
     const manifest =
       safeReadJson(path.join(fullPath, 'plugin.json')) ||
@@ -156,7 +205,7 @@ function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
       category = 'official';
       defaultUpdateMode = 'managed-official';
       defaultAdapter = 'marketplace';
-    } else if (hasSidecars || hasThemes || dir.startsWith('chuanban-')) {
+    } else if (hasSidecars || hasThemes) {
       category = 'community-installer';
       defaultUpdateMode = repoUrl ? 'release-only' : 'untracked';
       defaultAdapter = 'external-release';
@@ -186,6 +235,20 @@ function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
   }
 
   return results;
+}
+
+function detectClientManagedSkill(fullPath, realPath) {
+  const hasEgoMarker =
+    fs.existsSync(path.join(fullPath, '.ego-managed-skill')) ||
+    fs.existsSync(path.join(realPath, '.ego-managed-skill'));
+  const underEgoPath = /[\\/](?:citro labs[\\/]ego lite|\.local[\\/]share[\\/]ego)(?:[\\/]|$)/i.test(realPath);
+  if (hasEgoMarker || underEgoPath) {
+    return {
+      managedBy: 'ego lite',
+      hint: '由 ego lite 客户端托管，可通过 ego-browser upgrade 更新'
+    };
+  }
+  return null;
 }
 
 function scanStandaloneSkillsOnDisk(
@@ -224,6 +287,7 @@ function scanStandaloneSkillsOnDisk(
       const lockEntry = lockSkills[entry.name] || null;
       const lockRepoUrl =
         lockEntry?.sourceType === 'github' ? extractGitHubRepoUrl(lockEntry.sourceUrl || `https://github.com/${lockEntry.source}`) : null;
+      const clientManaged = detectClientManagedSkill(fullPath, realPath);
 
       if (!map.has(normKey)) {
         map.set(normKey, {
@@ -240,7 +304,8 @@ function scanStandaloneSkillsOnDisk(
           category: 'standalone-skill',
           repoUrl: lockRepoUrl,
           subpath: lockEntry?.skillPath ? path.posix.dirname(String(lockEntry.skillPath).replace(/\\/g, '/')) : '',
-          defaultUpdateMode: lockRepoUrl ? 'auto-update' : 'untracked',
+          clientManaged,
+          defaultUpdateMode: lockRepoUrl ? 'auto-update' : clientManaged ? 'client-managed' : 'untracked',
           defaultAdapter: 'single-skill',
           skills: [
             {
@@ -258,6 +323,12 @@ function scanStandaloneSkillsOnDisk(
           existing.locations.push(label);
         }
         existing.paths.push(fullPath);
+        if (!existing.clientManaged && clientManaged) {
+          existing.clientManaged = clientManaged;
+          if (!existing.repoUrl) {
+            existing.defaultUpdateMode = 'client-managed';
+          }
+        }
       }
     }
   };
@@ -309,6 +380,7 @@ export function scanInventory(dataDir, opts = {}) {
         (sourceType === 'redskill' && redskillSkills && Object.keys(redskillSkills).length > 0) ||
         hasMultiSources
     );
+    const isClientManaged = Boolean(!hasUpstream && item.clientManaged);
     const updateMode =
       reg.updateMode ||
       (item.category === 'official'
@@ -319,7 +391,9 @@ export function scanInventory(dataDir, opts = {}) {
             ? sourceType === 'redskill' || sourceType === 'multi-source' || sourceType === 'modelscope'
               ? 'auto-update'
               : item.defaultUpdateMode
-            : 'untracked');
+            : isClientManaged
+              ? 'client-managed'
+              : 'untracked');
     const adapter = reg.adapter || item.defaultAdapter;
     const installedVersion = item.version || reg.installedVersion || null;
     const marketplacePlugins = Array.isArray(reg.marketplacePlugins) ? reg.marketplacePlugins : null;
@@ -384,6 +458,17 @@ export function scanInventory(dataDir, opts = {}) {
       };
     });
 
+    let status = reg.status || (hasUpstream ? 'unknown' : isClientManaged ? 'client-managed' : 'untracked');
+    if (status === 'update-available' && installedVersion && reg.latestVersion) {
+      const cmpLatest = compareSemverLoose(installedVersion, reg.latestVersion);
+      const diskUpgraded = Boolean(
+        item.version && reg.installedVersion && compareSemverLoose(item.version, reg.installedVersion) > 0
+      );
+      if (cmpLatest !== null && (cmpLatest > 0 || (cmpLatest === 0 && (diskUpgraded || !reg.installedSha)))) {
+        status = 'up-to-date';
+      }
+    }
+
     merged.push({
       key: item.key,
       kind: item.kind,
@@ -407,6 +492,8 @@ export function scanInventory(dataDir, opts = {}) {
       marketplacePlugins,
       adapter,
       updateMode,
+      managedBy: isClientManaged ? item.clientManaged.managedBy : null,
+      managedHint: isClientManaged ? item.clientManaged.hint : null,
       installedVersion,
       installedSha: reg.installedSha || null,
       installedAt: reg.installedAt || null,
@@ -416,7 +503,7 @@ export function scanInventory(dataDir, opts = {}) {
       latestDate: reg.latestDate || null,
       latestSummary: reg.latestSummary || null,
       latestUrl: reg.latestUrl || repoUrl || null,
-      status: reg.status || (hasUpstream ? 'unknown' : 'untracked'),
+      status,
       lastError: reg.lastError || null,
       skills: annotatedSkills,
       skillCount: item.skillCount

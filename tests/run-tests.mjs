@@ -1122,7 +1122,8 @@ test('21. presets scope strictly to external-plugin, persist across upsertRegist
     writePlugin('marketing-skills', 22);
     writePlugin('light-ext', 3);
     writePlugin('gdocs', 1); // official via configJson
-    writePlugin('chuanban-diag', 0, { hasSidecars: true }); // community-installer
+    writePlugin('chuanban-diag', 0, { hasSidecars: true }); // hidden chuanban ecosystem plugin
+    writePlugin('other-sidecar-tool', 0, { hasSidecars: true }); // community-installer
     writePlugin(SELF_PLUGIN_ID, 0, { hasSidecars: true }); // self
 
     const configState = {
@@ -1146,6 +1147,7 @@ test('21. presets scope strictly to external-plugin, persist across upsertRegist
     });
     assert.equal('gdocs' in daily.states, false);
     assert.equal('chuanban-diag' in daily.states, false);
+    assert.equal('other-sidecar-tool' in daily.states, false);
     assert.equal(SELF_PLUGIN_ID in daily.states, false);
     assert.equal(daily.estimatedContextSkills, 4); // light-ext(3) + gdocs(1)
 
@@ -1257,5 +1259,175 @@ test('22. standalone HTTP server exposes budget UI, presets endpoints, and self-
   } finally {
     child.kill();
     await recycleIfWindows(tmpDataDir);
+  }
+});
+
+test('23. parseFrontmatter extracts nested metadata.version and preserves top-level precedence', () => {
+  const nestedQuoted = parseFrontmatter(
+    '---\nname: ego-browser\ndescription: >-\n  Multi line\n  desc\nmetadata:\n  version: "2.2.1"\n  date: "2026-10-16"\n---\n# Body'
+  );
+  assert.equal(nestedQuoted.name, 'ego-browser');
+  assert.equal(nestedQuoted.description, 'Multi line desc');
+  assert.equal(nestedQuoted.version, '2.2.1');
+  assert.equal(nestedQuoted.metadata.version, '2.2.1');
+  assert.equal(nestedQuoted.metadata.date, '2026-10-16');
+
+  const nestedUnquoted = parseFrontmatter('---\nname: demo\nmetadata:\n  version: 3.0.0\n---\n');
+  assert.equal(nestedUnquoted.version, '3.0.0');
+
+  const topWins = parseFrontmatter(
+    '---\nname: demo\nversion: 1.5.0\nmetadata:\n  version: "9.9.9"\n---\n'
+  );
+  assert.equal(topWins.version, '1.5.0');
+});
+
+test('24. scanInventory detects client-managed skills (ego lite) and excludes them from trackableCount', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-client-'));
+  const tmpDataDir = path.join(tmpRoot, 'data');
+  const tmpPluginsDir = path.join(tmpRoot, 'plugins');
+  const tmpGlobalSkills = path.join(tmpRoot, 'global-skills');
+  const tmpAgentsSkills = path.join(tmpRoot, 'agents-skills');
+  const egoStorageDir = path.join(tmpRoot, '.local', 'share', 'ego', 'ego-skills');
+
+  try {
+    fs.mkdirSync(tmpPluginsDir, { recursive: true });
+    fs.mkdirSync(path.join(tmpGlobalSkills, 'marked-skill'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpGlobalSkills, 'marked-skill', 'SKILL.md'),
+      '---\nname: marked-skill\ndescription: Marker managed\nmetadata:\n  version: "2.2.1"\n---\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(tmpGlobalSkills, 'marked-skill', '.ego-managed-skill'), 'marked-skill\n', 'utf8');
+
+    fs.mkdirSync(egoStorageDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(egoStorageDir, 'SKILL.md'),
+      '---\nname: ego-browser\ndescription: Path managed\nmetadata:\n  version: "2.2.1"\n---\n',
+      'utf8'
+    );
+    fs.mkdirSync(tmpAgentsSkills, { recursive: true });
+    fs.symlinkSync(egoStorageDir, path.join(tmpAgentsSkills, 'ego-browser'), 'junction');
+
+    const inv = scanInventory(tmpDataDir, {
+      pluginsDir: tmpPluginsDir,
+      globalSkillsDir: tmpGlobalSkills,
+      agentsSkillsDir: tmpAgentsSkills,
+      configJson: { plugins: {} }
+    });
+
+    const marked = inv.items.find((i) => i.id === 'marked-skill');
+    assert.ok(marked, 'Expected marked-skill');
+    assert.equal(marked.installedVersion, '2.2.1');
+    assert.equal(marked.updateMode, 'client-managed');
+    assert.equal(marked.status, 'client-managed');
+    assert.equal(marked.managedBy, 'ego lite');
+
+    const ego = inv.items.find((i) => i.id === 'ego-browser');
+    assert.ok(ego, 'Expected ego-browser');
+    assert.equal(ego.installedVersion, '2.2.1');
+    assert.equal(ego.updateMode, 'client-managed');
+    assert.equal(ego.status, 'client-managed');
+    assert.equal(ego.managedBy, 'ego lite');
+
+    assert.equal(inv.summary.trackableCount, 0, 'Client-managed skills must not be counted in trackableCount');
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('25. scanInventory hides chuanban-* plugins and reconciles stale update-available when disk version catches up', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-chuanban-'));
+  const tmpDataDir = path.join(tmpRoot, 'data');
+  const tmpPluginsDir = path.join(tmpRoot, 'plugins');
+  const tmpGlobalSkills = path.join(tmpRoot, 'global-skills');
+  const tmpAgentsSkills = path.join(tmpRoot, 'agents-skills');
+
+  const writePluginDir = (dir, manifest, extra = {}) => {
+    const pDir = path.join(tmpPluginsDir, dir);
+    fs.mkdirSync(pDir, { recursive: true });
+    if (extra.hasSidecars) fs.mkdirSync(path.join(pDir, 'sidecars'), { recursive: true });
+    if (extra.hasThemes) fs.mkdirSync(path.join(pDir, 'themes'), { recursive: true });
+    fs.writeFileSync(path.join(pDir, 'plugin.json'), JSON.stringify({ name: dir, ...manifest }), 'utf8');
+  };
+
+  try {
+    fs.mkdirSync(tmpGlobalSkills, { recursive: true });
+    fs.mkdirSync(tmpAgentsSkills, { recursive: true });
+
+    // chuanban-* plugins should be completely hidden even if registry still holds stale update-available records
+    writePluginDir('chuanban-antigravity-themes', { version: '6.3.16', repository: 'https://github.com/Anarcadia/chuanban-antigravity-theme-patch' }, { hasThemes: true });
+    writePluginDir('chuanban-diag', { version: '3.0.1', repository: 'https://github.com/shixiaogaoya/chuanban-antigravity-diag' }, { hasSidecars: true });
+    writePluginDir('chuanban-token-analytics', { version: '6.3.16', repository: 'https://github.com/Anarcadia/chuanban-antigravity-theme-patch' }, { hasSidecars: true });
+
+    // Non-chuanban sidecar plugin remains visible as community-installer
+    writePluginDir('other-sidecar-tool', { version: '1.2.0', repository: 'https://github.com/example/other-tool' }, { hasSidecars: true });
+    // Disk upgraded above cached latestVersion
+    writePluginDir('disk-ahead', { version: '2.0.1', repository: 'https://github.com/example/disk-ahead' });
+    // Disk upgraded to match cached latestVersion
+    writePluginDir('disk-equal', { version: '1.5.0', repository: 'https://github.com/example/disk-equal' });
+    // Disk did NOT change from reg.installedVersion while SHA differs -> stays update-available
+    writePluginDir('sha-outdated', { version: '1.0.0', repository: 'https://github.com/example/sha-outdated' });
+
+    upsertRegistryItem(tmpDataDir, 'plugin:chuanban-diag', {
+      kind: 'plugin',
+      id: 'chuanban-diag',
+      repoUrl: 'https://github.com/shixiaogaoya/chuanban-antigravity-diag',
+      installedVersion: '2.1.0',
+      latestVersion: '3.0.1',
+      status: 'update-available'
+    });
+    upsertRegistryItem(tmpDataDir, 'plugin:disk-ahead', {
+      kind: 'plugin',
+      id: 'disk-ahead',
+      repoUrl: 'https://github.com/example/disk-ahead',
+      installedVersion: '1.9.0',
+      installedSha: 'aaaa111',
+      latestVersion: '2.0.0',
+      latestSha: 'bbbb222',
+      status: 'update-available'
+    });
+    upsertRegistryItem(tmpDataDir, 'plugin:disk-equal', {
+      kind: 'plugin',
+      id: 'disk-equal',
+      repoUrl: 'https://github.com/example/disk-equal',
+      installedVersion: '1.4.0',
+      installedSha: 'cccc333',
+      latestVersion: '1.5.0',
+      latestSha: 'dddd444',
+      status: 'update-available'
+    });
+    upsertRegistryItem(tmpDataDir, 'plugin:sha-outdated', {
+      kind: 'plugin',
+      id: 'sha-outdated',
+      repoUrl: 'https://github.com/example/sha-outdated',
+      installedVersion: '1.0.0',
+      installedSha: 'eeee555',
+      latestVersion: '1.0.0',
+      latestSha: 'ffff666',
+      status: 'update-available'
+    });
+
+    const inv = scanInventory(tmpDataDir, {
+      pluginsDir: tmpPluginsDir,
+      globalSkillsDir: tmpGlobalSkills,
+      agentsSkillsDir: tmpAgentsSkills,
+      configJson: { plugins: {} }
+    });
+
+    assert.equal(inv.items.some((i) => i.id.startsWith('chuanban-')), false);
+    const other = inv.items.find((i) => i.id === 'other-sidecar-tool');
+    assert.ok(other);
+    assert.equal(other.category, 'community-installer');
+
+    assert.equal(inv.items.find((i) => i.id === 'disk-ahead')?.status, 'up-to-date');
+    assert.equal(inv.items.find((i) => i.id === 'disk-equal')?.status, 'up-to-date');
+    assert.equal(inv.items.find((i) => i.id === 'sha-outdated')?.status, 'update-available');
+
+    assert.equal(inv.summary.communityAndOfficialCount, 1);
+    assert.equal(inv.summary.totalCount, 4);
+    assert.equal(inv.summary.trackableCount, 4);
+    assert.equal(inv.summary.updatesAvailable, 1);
+  } finally {
+    await recycleIfWindows(tmpRoot);
   }
 });

@@ -125,7 +125,7 @@ function buildBuiltinPresets(externalPlugins) {
     {
       id: 'builtin:all-off',
       name: '外部休眠',
-      description: '停用全部外部插件，仅保留官方/社区插件与独立 Skill',
+      description: '停用全部外部插件，仅保留官方插件与独立 Skill',
       builtin: true,
       states: allOffMap
     }
