@@ -164,7 +164,14 @@ function readSkillsUnderDir(skillsDir) {
   return skills.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
+export const CHUANBAN_ECOSYSTEM_PLUGIN_DIRS = new Set(['amark', 'guiyulou-antigravity-sidebar']);
+
+export function isChuanbanEcosystemPluginDir(dirName) {
+  const normalized = String(dirName || '').trim().toLowerCase();
+  return Boolean(normalized && (normalized.startsWith('chuanban-') || CHUANBAN_ECOSYSTEM_PLUGIN_DIRS.has(normalized)));
+}
+
+export function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
   if (!fs.existsSync(pluginsDir)) return [];
   const configPlugins = configJson?.plugins && typeof configJson.plugins === 'object' ? configJson.plugins : {};
   const entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
@@ -173,7 +180,7 @@ function scanPluginsOnDisk(configJson, pluginsDir = PLUGINS_DIR) {
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     const dir = entry.name;
-    if (dir.startsWith('chuanban-')) continue;
+    if (isChuanbanEcosystemPluginDir(dir)) continue;
     const fullPath = path.join(pluginsDir, dir);
     const manifest =
       safeReadJson(path.join(fullPath, 'plugin.json')) ||

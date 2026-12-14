@@ -11,7 +11,12 @@ const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TESTS_DIR, '..');
 const SERVER_DIR = path.join(REPO_ROOT, 'sidecars', 'hub_server');
 
-const { parseFrontmatter, scanInventory } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'scanner.mjs')));
+const {
+  isChuanbanEcosystemPluginDir,
+  parseFrontmatter,
+  scanInventory,
+  scanPluginsOnDisk
+} = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'scanner.mjs')));
 const { parseGitHubUrl } = await import(pathToUrl(path.join(SERVER_DIR, 'lib', 'github.mjs')));
 const {
   computeMultiSourceSha,
@@ -1427,6 +1432,35 @@ test('25. scanInventory hides chuanban-* plugins and reconciles stale update-ava
     assert.equal(inv.summary.totalCount, 4);
     assert.equal(inv.summary.trackableCount, 4);
     assert.equal(inv.summary.updatesAvailable, 1);
+  } finally {
+    await recycleIfWindows(tmpRoot);
+  }
+});
+
+test('30. scanPluginsOnDisk excludes chuanban ecosystem non-chuanban- dirs like amark and guiyulou', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(tmpdir(), 'ext-mgr-chuanban-'));
+  try {
+    const tmpPluginsDir = path.join(tmpRoot, 'plugins');
+    for (const dirName of ['chuanban-diag', 'amark', 'guiyulou-antigravity-sidebar', 'demo-external']) {
+      const pDir = path.join(tmpPluginsDir, dirName);
+      fs.mkdirSync(pDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pDir, 'plugin.json'),
+        JSON.stringify({ name: dirName, version: '1.0.0' }),
+        'utf8'
+      );
+    }
+
+    assert.equal(isChuanbanEcosystemPluginDir('amark'), true);
+    assert.equal(isChuanbanEcosystemPluginDir('guiyulou-antigravity-sidebar'), true);
+    assert.equal(isChuanbanEcosystemPluginDir('chuanban-diag'), true);
+    assert.equal(isChuanbanEcosystemPluginDir('demo-external'), false);
+
+    const scanned = scanPluginsOnDisk({ plugins: {} }, tmpPluginsDir);
+    assert.deepEqual(
+      scanned.map((p) => p.dir),
+      ['demo-external']
+    );
   } finally {
     await recycleIfWindows(tmpRoot);
   }
